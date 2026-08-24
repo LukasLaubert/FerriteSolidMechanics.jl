@@ -141,12 +141,11 @@ MPI support is enabled automatically whenever `MPI.Init()` has been called in th
 
 ## Dimensionality wrappers
 
-The generic `PlaneStrain` and `PlaneStress` wrappers embed the 2D deformation gradient into 3D, call the 3D constitutive update, and extract the in-plane parts.
-Wrappable 3D materials expose `compute_PK1_3D(material, F, dt, state)` and `update_state_from_3D!(state, material, F, dt)`.
-The second hook writes the current/trial state for the converged embedded 3D deformation; the final commit still happens through `update_states!`.
-See the [Wrappers](wrappers.md) page for the exact embedding, static-condensation, and local-Newton math.
-Some materials provide custom wrapper routes:
-`Ogden` follows the same public wrapper API but uses an exact-tangent wrapper assembly, while `VEVP_Zhao2021_AT` supports `PlaneStrain` through an analytical tangent path but not `PlaneStress` (this would require derivation and implementation of another matching 2D tangent).
+The generic `PlaneStrain` and `PlaneStress` wrappers embed the 2D strain measure into 3D, call the 3D constitutive update, and reduce the returned stress and tangent to their in-plane parts.
+Any 3D material is wrappable as it stands.
+Optionally, a finite-strain material can redirect them to a stress-only `compute_PK1_3D` hook, paired with `update_state_from_3D!`, by declaring `tangent_source`.
+This can lead to a significant increase in speed.
+See the [Wrappers](wrappers.md) page for the exact embedding, static condensation, and local-Newton math.
 
 ## Material constructor conventions
 

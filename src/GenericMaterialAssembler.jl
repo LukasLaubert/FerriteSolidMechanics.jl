@@ -129,20 +129,16 @@ It is marked `@inline` so the `applicable`/`reinit!` call resolves at the call s
     throw(ArgumentError("Alpha values object $(typeof(av)) must implement Ferrite.reinit!(av, cellid::Int)"))
 end
 
-const _KINEMATICS_FALLBACK = which(kinematics, Tuple{AbstractMaterial})
-
 function _linear_cell_flag(mat::AbstractMaterial)
-    isptr = is_linear(mat)
-    # kinematics is optional for materials with a custom _assemble_element!, so ask
-    # only those that declare it; the fallback method throws rather than answering
-    declares_kinematics = which(kinematics, Tuple{typeof(mat)}) !== _KINEMATICS_FALLBACK
-    if isptr && declares_kinematics && kinematics(mat) isa FiniteStrain
+    is_linear(mat) || return false
+    # Non-throwing query: kinematics is optional for a custom _assemble_element! material
+    if _declared_kinematics(mat) isa FiniteStrain
         throw(ArgumentError(
             "$(nameof(typeof(mat))) declares is_linear = true with FiniteStrain kinematics. " *
             "Linear cells are preassembled once at F = I and their residual is taken as K_linear * u, " *
             "which is only valid for a displacement-independent tangent."))
     end
-    return isptr
+    return true
 end
 
 """
@@ -153,37 +149,26 @@ Build a [`GenericMaterialAssembler`](@ref) from either a single material applied
 Create the assembler once, after the `DofHandler` and `ConstraintHandler` are closed, and reuse it for the whole simulation.
 
 # Arguments
-- `material` / `materials_by_cellset`: a single `AbstractMaterial` or a
-  `Dict{String,<:AbstractMaterial}`. The dictionary form assigns different
-  materials to different cellsets of the same grid, for example a stiff
-  inclusion embedded in a soft matrix. The named cellsets must cover the active
-  cells of `dh` exactly once. Cells outside `get_cells(dh)` are ignored.
-- `dh::DofHandler`: a closed Ferrite `DofHandler`. Every sub-dof-handler of a
-  mixed-element grid is supported.
-- `ch::ConstraintHandler`: a closed Ferrite `ConstraintHandler`. Its Dirichlet
-  pattern allocates both the linear and tangent sparse matrices.
-- `ah=nothing`: optional user-supplied object. When it is non-`nothing`, the
-  assembler calls [`create_alpha_values`](@ref) for a per-`CellValues`
-  alpha-values object, then calls `reinit!(av, cellid)` for each cell. Material
-  element routines apply `alpha_value(av, qp)` in the integration weight of
-  stiffness and residual contributions, and `compute_stresses` applies the same
-  factor to stress output. With `ah === nothing`, the default
-  `alpha_value(::Nothing, ::Int) = 1.0` applies.
-- `quadrature_order=nothing`: optional quadrature order. An `Int` sets one order
-  for every sub-dof-handler, a `Vector{Int}` sets one order per sub-dof-handler
-  in order, and `nothing` auto-detects from the field interpolation (typically
-  `order(ip) + 1` for order > 1, else `2`). The order is keyed by
-  sub-dof-handler, not by material, so two materials sharing one
-  `SubDofHandler` also share its quadrature rule. To give the cellsets of a
-  multi-material grid different orders, declare one `SubDofHandler` per cellset
-  and pass a `Vector{Int}`.
-- `thickness=1.0`: scalar multiplier applied to the element stiffness and
-  residual as `ke .*= thickness; re .*= thickness`. Omit it for 3D problems,
-  where the default `1.0` is a no-op. For 2D plane problems, pass the physical
-  out-of-plane thickness the model requires, for example `thickness=0.1` for a
-  millimetre-thick sheet. The wrappers [`PlaneStrain`](@ref) and
-  [`PlaneStress`](@ref) require no thickness; their stress is
-  per-unit-thickness by convention.
+- `material` / `materials_by_cellset`: a single `AbstractMaterial` or a `Dict{String,<:AbstractMaterial}`.
+  The dictionary form assigns different materials to different cellsets of the same grid, for example a stiff inclusion embedded in a soft matrix.
+  The named cellsets must cover the active cells of `dh` exactly once.
+  Cells outside `get_cells(dh)` are ignored.
+- `dh::DofHandler`: a closed Ferrite `DofHandler`.
+  Every sub-dof-handler of a mixed-element grid is supported.
+- `ch::ConstraintHandler`: a closed Ferrite `ConstraintHandler`.
+  Its Dirichlet pattern allocates both the linear and tangent sparse matrices.
+- `ah=nothing`: optional user-supplied object.
+  When it is non-`nothing`, the assembler calls [`create_alpha_values`](@ref) for a per-`CellValues` alpha-values object, then calls `reinit!(av, cellid)` for each cell.
+  Material element routines apply `alpha_value(av, qp)` in the integration weight of stiffness and residual contributions, and `compute_stresses` applies the same factor to stress output.
+  With `ah === nothing`, the default `alpha_value(::Nothing, ::Int) = 1.0` applies.
+- `quadrature_order=nothing`: optional quadrature order.
+  An `Int` sets one order for every sub-dof-handler, a `Vector{Int}` sets one order per sub-dof-handler in order, and `nothing` auto-detects from the field interpolation (typically `order(ip) + 1` for order > 1, else `2`).
+  The order is keyed by sub-dof-handler, not by material, so two materials sharing one `SubDofHandler` also share its quadrature rule.
+  To give the cellsets of a multi-material grid different orders, declare one `SubDofHandler` per cellset and pass a `Vector{Int}`.
+- `thickness=1.0`: scalar multiplier applied to the element stiffness and residual as `ke .*= thickness; re .*= thickness`.
+  Omit it for 3D problems, where the default `1.0` is a no-op.
+  For 2D plane problems, pass the physical out-of-plane thickness the model requires, for example `thickness=0.1` for a millimetre-thick sheet.
+  The wrappers [`PlaneStrain`](@ref) and [`PlaneStress`](@ref) require no thickness; their stress is per-unit-thickness by convention.
 
 # Additional call shapes
 
@@ -203,8 +188,7 @@ These forward to the keyword form.
 - Sparse-matrix allocation matching the Dirichlet pattern of `ch`
 - Per-cell mapping from `cellid` to material and to sub-dof-handler
 - One `CellValues` per sub-dof-handler
-- The linear stiffness of materials with `is_linear == true` (`Hooke`,
-  `Hooke2D`), preassembled once into `K_linear`
+- The linear stiffness of materials with `is_linear == true` (`Hooke`, `Hooke2D`), preassembled once into `K_linear`
 - One `AbstractMaterialState` per owned nonlinear cell per quadrature point
 - Per-owned-cell result buffers used by the two-phase assembly
 - A stress cache of shape `(max_nquadpoints, ncells)`
@@ -495,10 +479,8 @@ For viscous models, `dt=0.0` freezes the viscous evolution rather than producing
 
 Assembly runs in two passes:
 
-1. Each owned nonlinear cell computes its element `ke` and `re` in parallel
-   (`OhMyThreads.@tasks`, greedy scheduler)
-2. Per-cell results are scattered into the global matrix and vector, and
-   reduced across MPI ranks when `MPI.COMM_WORLD` has more than one process
+1. Each owned nonlinear cell computes its element `ke` and `re` in parallel (`OhMyThreads.@tasks`, greedy scheduler)
+2. Per-cell results are scattered into the global matrix and vector, and reduced across MPI ranks when `MPI.COMM_WORLD` has more than one process
 
 Linear cells, those whose material has `is_linear == true`, are preassembled once when the assembler is created and are added to the tangent on every call without re-evaluation.
 
@@ -517,8 +499,7 @@ end
 """
     _run_local_phase!(fem, phase, recover, args...)
 
-Run `phase(fem, args...)` and make any failure collective before it propagates, so
-peer ranks cannot block in the reduction that follows.
+Run `phase(fem, args...)` and make any failure collective before it propagates, so peer ranks cannot block in the reduction that follows.
 
 With `recover = true`, `_run_local_phase!` returns a [`LocalAssemblyFailure`](@ref) instead of throwing it, and returns [`RemoteAssemblyFailure`](@ref) on ranks where another rank failed.
 With `recover = false` it always throws.
@@ -556,8 +537,7 @@ Non-throwing wrapper around [`stiffness_matrix`](@ref) for adaptive outer solver
 Returns a named tuple:
 
 - `(converged = true, K = K, r = r, error = nothing)` on success
-- `(converged = false, K = nothing, r = nothing, error = err)` when a
-  recoverable [`LocalAssemblyFailure`](@ref) occurs
+- `(converged = false, K = nothing, r = nothing, error = err)` when a recoverable [`LocalAssemblyFailure`](@ref) occurs
 
 Only `LocalAssemblyFailure` is treated as recoverable.
 Every other exception is rethrown, including a `MethodError` in a material implementation and a generic `DomainError` that does not subtype `LocalAssemblyFailure`.

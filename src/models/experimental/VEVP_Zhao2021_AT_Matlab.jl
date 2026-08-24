@@ -121,6 +121,7 @@ end
 ##########################
 
 is_linear(::VEVP_Zhao2021_AT_Matlab) = false
+kinematics(::VEVP_Zhao2021_AT_Matlab) = FiniteStrain()
 
 function create_state(mat::VEVP_Zhao2021_AT_Matlab)
     NV = mat.vevp_NV

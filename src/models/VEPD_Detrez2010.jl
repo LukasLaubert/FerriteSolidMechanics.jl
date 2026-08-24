@@ -360,7 +360,7 @@ function material_stress(mp::VEPD_Detrez2010, F::Tensor{2,3}, state::VEPD_Detrez
 end
 
 # 2D wrapper interface for VEPD_Detrez2010
-reduction_strategy(::VEPD_Detrez2010) = ADHook()
+tangent_source(::VEPD_Detrez2010) = compute_PK1_3D
 
 function compute_PK1_3D(mp::VEPD_Detrez2010, F::Tensor{2,3,T}, dt, state::VEPD_Detrez2010State) where T
     return compute_vepd_PK1(F, dt, mp, state)

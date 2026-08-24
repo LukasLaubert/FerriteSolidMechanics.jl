@@ -75,8 +75,7 @@ Using this notation, the return mapping algorithm is evaluated as follows:
 In the elastic regime, the analytical tangent returns `Dᵉ`; in the plastic regime, it returns the algorithmic tangent from the return mapping update.
 Hardening is further linear isotropic: `σʸ = σ₀ + H k`.
 
-The generic 2D wrappers use the model's `compute_PK1_3D` and `update_state_from_3D!` hooks.
-`update_state_from_3D!` writes the current trial plastic state from the embedded 3D strain.
+The generic 2D wrappers drive the model with the embedded 3D strain and reduce the `σ` and `∂σ/∂ε` it returns.
 
 ## Constructor
 

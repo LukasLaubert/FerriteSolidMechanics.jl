@@ -153,6 +153,7 @@ end
 
 # 2D wrapper interface shared by all hyperelastic materials
 compute_PK1_3D(mp::AbstractHyperelastic, F::Tensor{2,3}, dt, state) = _pk1_from_second_piola(F, mp)
+tangent_source(::AbstractHyperelastic) = compute_PK1_3D
 update_state_from_3D!(state, mp::AbstractHyperelastic, F, dt) = nothing
 
 ############################################################
@@ -246,39 +247,29 @@ end
 # Generic PlaneStrain/PlaneStress hooks (fallback via kinematics) #
 ###################################################################
 
-# A SmallStrain material is wrappable straight from material_response: the
-# wrappers pass the embedded 3D F, we take ε = sym(F - I), evaluate the
-# constitutive update, and map σ to PK1. FiniteStrain materials have no such
-# universal conversion, so the FiniteStrain branch below errors. Both are
-# reached only when a material has no hand-written hook.
-compute_PK1_3D(mp::AbstractMaterial, F::Tensor{2,3}, dt, state) =
-    _compute_PK1_3D(kinematics(mp), mp, F, dt, state)
+# Reached when a material has no hand-written method
+# both drive material_response with the strain measure the material declares
+@inline _strain_from_3D(::SmallStrain, F) = symmetric(F - one(F))
+@inline _strain_from_3D(::FiniteStrain, F) = F
+
+compute_PK1_3D(mp::AbstractMaterial, F::Tensor{2,3}, dt, state) = _compute_PK1_3D(kinematics(mp), mp, F, dt, state)
 
 function _compute_PK1_3D(::SmallStrain, mp, F::Tensor{2,3}, dt, state)
-    ε = symmetric(F - one(F))
-    σ, _, _ = material_response(mp, ε, state, dt, allocate_material_cache(mp))
+    σ, _, _ = material_response(mp, _strain_from_3D(SmallStrain(), F), state, dt, allocate_material_cache(mp))
     return det(F) * σ ⋅ inv(F)'
 end
 
-_compute_PK1_3D(::FiniteStrain, mp, F, dt, state) = throw(ArgumentError(
-    "$(typeof(mp)) uses FiniteStrain kinematics and provides no compute_PK1_3D method; " *
-    "finite-strain materials must implement compute_PK1_3D to be wrapped by PlaneStrain/PlaneStress."))
+_compute_PK1_3D(::FiniteStrain, mp, F::Tensor{2,3}, dt, state) = material_response(mp, F, state, dt, allocate_material_cache(mp))[1]
 
-update_state_from_3D!(state, mp::AbstractMaterial, F, dt) =
-    _update_state_from_3D!(kinematics(mp), state, mp, F, dt)
+update_state_from_3D!(state, mp::AbstractMaterial, F, dt) = _update_state_from_3D!(kinematics(mp), state, mp, F, dt)
 
 # Stateless materials have no trial to store – skip the material_response call.
-_update_state_from_3D!(::SmallStrain, state::NoState, mp, F, dt) = nothing
+_update_state_from_3D!(::AbstractKinematics, state::NoState, mp, F, dt) = nothing
 
-function _update_state_from_3D!(::SmallStrain, state, mp, F, dt)
-    ε = symmetric(F - one(F))
-    _, _, new = material_response(mp, ε, state, dt, allocate_material_cache(mp))
+function _update_state_from_3D!(kin::AbstractKinematics, state, mp, F, dt)
+    _, _, new = material_response(mp, _strain_from_3D(kin, F), state, dt, allocate_material_cache(mp))
     new === state && return nothing
     new isa AbstractMaterialState && return new
     set_trial!(state, new)
     return nothing
 end
-
-_update_state_from_3D!(::FiniteStrain, state, mp, F, dt) = throw(ArgumentError(
-    "$(typeof(mp)) uses FiniteStrain kinematics and provides no update_state_from_3D! method; " *
-    "finite-strain materials must implement update_state_from_3D! to be wrapped by PlaneStrain/PlaneStress."))

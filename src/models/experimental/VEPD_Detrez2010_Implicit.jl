@@ -48,6 +48,7 @@ function update_state!(state::VEPD_Detrez2010_ImplicitState)
 end
 
 is_linear(::VEPD_Detrez2010_Implicit) = false
+kinematics(::VEPD_Detrez2010_Implicit) = FiniteStrain()
 
 # --- Potentials ---
 
@@ -152,6 +153,8 @@ function _compute_stress_qp(mp::VEPD_Detrez2010_Implicit, cellvalues, alphavalue
 end
 
 # 2D wrapper interface for VEPD_Detrez2010_Implicit
+tangent_source(::VEPD_Detrez2010_Implicit) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEPD_Detrez2010_Implicit, F::Tensor{2,3,T}, dt, state::VEPD_Detrez2010_ImplicitState) where T
     return compute_vepd_PK1_implicit(F, dt, mp, state)
 end

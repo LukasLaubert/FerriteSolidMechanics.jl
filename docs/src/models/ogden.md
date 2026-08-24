@@ -100,10 +100,9 @@ The analytical tangent avoids this by using divided differences with repeated-ei
 No AD tangent option is therefore provided.
 
 ### Wrapper paths
-`PlaneStrain(Ogden(...))` and `PlaneStress(Ogden(...))` are supported through Ogden-specific assembly methods.
-These methods call the same exact 3D PK1 stress and tangent as the direct 3D model, then extract or condense the 2D response, respectively.
-The public wrapper API is unchanged; however, this internal route is specific to Ogden because it avoids generic AD through spectral powers.
-Since the material has no history, `update_state_from_3D!` is a no-op.
+`PlaneStrain(Ogden(...))` and `PlaneStress(Ogden(...))` use the generic wrappers.
+Unlike other bundled hyperelastic models, `Ogden` is not routed through `compute_PK1_3D` as differentiating that hook goes through spectral powers, which are non-finite at repeated principal stretches.
+In turn, the analytical tangent stays finite.
 
 ## Constructor
 

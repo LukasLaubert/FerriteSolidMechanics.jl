@@ -32,6 +32,7 @@ function update_state!(state::VEPD_Detrez2010_ExactViscoState)
 end
 
 is_linear(::VEPD_Detrez2010_ExactVisco) = false
+kinematics(::VEPD_Detrez2010_ExactVisco) = FiniteStrain()
 
 function _vepd_crystalline_S_exact(Ce::SymmetricTensor{2,3,T}, mat::VEPD_Detrez2010_ExactVisco) where T
     return _vepd_crystalline_stress(Ce, mat.E, mat.ν)
@@ -116,6 +117,8 @@ function _compute_stress_qp(mp::VEPD_Detrez2010_ExactVisco, cellvalues, alphaval
 end
 
 # 2D wrapper interface for VEPD_Detrez2010_ExactVisco
+tangent_source(::VEPD_Detrez2010_ExactVisco) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEPD_Detrez2010_ExactVisco, F::Tensor{2,3,T}, dt, state::VEPD_Detrez2010_ExactViscoState) where T
     return compute_vepd_PK1_Exact(F, dt, mp, state)
 end

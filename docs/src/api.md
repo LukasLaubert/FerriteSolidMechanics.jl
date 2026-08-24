@@ -31,7 +31,8 @@ Because the direct sparse solve (`K \ r`) lives in the driver's Newton loop rath
 As general guidance, three helpers provide settings measured on the [NHR@FAU Fritz cluster](https://doc.nhr.fau.de/clusters/fritz/):
 
 [`recommended_solve_settings`](@ref) returns solver, ranks, threads, BLAS threads and estimated memory for a given grid and node, and whether that memory fits.
-[`recommended_blas_threads`](@ref) returns the BLAS thread count alone: `ncores` in 3D when the rank has the node to itself, and 1 in 2D or when ranks share a node. The 3D gain is mesh-gated, reaching 2.1× at 108k DOFs while a 15k-DOF grid solved faster on a single thread.
+[`recommended_blas_threads`](@ref) returns the BLAS thread count alone: `ncores` in 3D when the rank has the node to itself, and 1 in 2D or when ranks share a node.
+The 3D gain is mesh-gated, reaching 2.1× at 108k DOFs while a 15k-DOF grid solved faster on a single thread.
 [`estimated_replicated_memory_gb`](@ref) predicts the per-rank memory peak of the replicated solve, where every rank holds its own copy of the LU factorization.
 
 The [Performance and parallel execution](@ref) page provides the measurements behind them.
@@ -153,11 +154,15 @@ _compute_stress_qp
 
 ### Dimensionality wrapper extension points
 
-The following two exported hooks allow a 3D material to be wrapped by `PlaneStrain` and `PlaneStress`, which are documented on the [Material model API](api_models.md) page.
-A `FiniteStrain` material must implement both, since no universal conversion from deformation gradient to stress exists for finite-strain kinematics.
-A `SmallStrain` material and any `AbstractHyperelastic` subtype require neither: the `SmallStrain` fallback derives both hooks from [`material_response`](@ref), while the `AbstractHyperelastic` fallback derives the stress from the strain energy `Ψ` and provides a no-op state update.
+A 3D material is wrappable by `PlaneStrain` and `PlaneStress`, documented on the [Material model API](api_models.md) page, as soon as it implements [`kinematics`](@ref) and [`material_response`](@ref).
+The wrappers then restrict (plane strain) or condense (plane stress) the tangent `material_response` returns.
+
+Optionally, [`tangent_source`](@ref) redirects the wrappers to a custom [`compute_PK1_3D`](@ref), which they differentiate instead.
+That can pay off significantly for a `FiniteStrain` material whose own 3D tangent is expensive to form.
+[`update_state_from_3D!`](@ref) writes the trial state on that path.
 
 ```@docs
+tangent_source
 compute_PK1_3D
 update_state_from_3D!
 ```

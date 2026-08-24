@@ -20,7 +20,7 @@ export AbstractMaterial, AbstractMaterialState, NoState,
        _assemble_element!, _compute_stress_qp,
        deformation_gradient,
        alpha_value, create_alpha_values,
-       compute_PK1_3D, update_state_from_3D!,
+       compute_PK1_3D, update_state_from_3D!, tangent_source,
        TimeStepController, TimeStepControllerExhausted, accept_step!, reject_step!, reset_controller!,
        GenericMaterialAssembler, create_assembler, stiffness_matrix, try_stiffness_matrix, compute_forces, compute_stresses, update_states!, revert_states!,
        AbstractLoad, LoadHandler, Traction, Pressure, NodalForce, BodyForce, external_forces!,
@@ -28,7 +28,7 @@ export AbstractMaterial, AbstractMaterialState, NoState,
        distributed_solve, DistributedSolveError,
        Hooke, Hooke2D, NeoHooke, ArrudaBoyce, MooneyRivlin, Ogden, J2Plasticity,
        VEPD_Detrez2010, VEPD_Detrez2010ConvergenceError, VEVP_Zhao2021_AD, VEVP_Zhao2021_AT, VEVP_MOAMMM, VEVP_MOAMMMConvergenceError,
-       PlaneStrain, PlaneStress, PlaneStressConvergenceError,
+       Reduced, PlaneStrain, PlaneStress, PlaneStressConvergenceError,
        FromMaterialModelsBase, MMBState, MaterialModelsBaseConvergenceError
 
 include("Interfaces.jl")
@@ -61,7 +61,7 @@ module Experimental
     using ..FerriteSolidMechanics: AbstractMaterial, AbstractMaterialState, NoState, LocalAssemblyFailure, alpha_value, lame_parameters, _vepd_crystalline_stress, _vepd_network_stress, assemble_pk1_tangent!,
                               AbstractHyperelastic, SmallStrain, FiniteStrain, MajorSymmetric, Unsymmetric, set_trial!
     import ..FerriteSolidMechanics: is_linear, create_state, update_state!, revert_state!, copy_state!, _assemble_element!, _compute_stress_qp, compute_PK1_3D, update_state_from_3D!, deformation_gradient,
-                               material_response, kinematics, material_stress, allocate_material_cache, tangent_symmetry, Ψ
+                               material_response, kinematics, material_stress, allocate_material_cache, tangent_symmetry, Ψ, tangent_source
 
     include("models/experimental/VEVP_Zhao2021_AD_Simplified.jl")
     include("models/experimental/VEPD_Detrez2010_Optimized.jl")

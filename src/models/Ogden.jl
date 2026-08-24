@@ -183,51 +183,6 @@ end
 
 @inline _finite_strain_pk1_tangent(F::Tensor{2,3,T}, mp::Ogden, dt) where T = _ogden_pk1_tangent(F, mp)
 
-@inline function _ogden_extract_plane_strain_tangent(dP3D::AbstractTensor{4,3,T}) where T
-    return Tensor{4,2,T}((i, j, k, l) -> dP3D[i, j, k, l])
-end
-
-# Wrapper specializations: Ogden provides the analytic (P, ∂P∂F) pair, so the
-# 2D reductions use it directly instead of AD through the 2D->3D embedding.
-# Both use Tensors.value on F2D, which the assembler passes as Float64; these paths are not AD-transparent.
-function material_response(ps::PlaneStrain{<:Ogden}, F2D::Tensor{2,2}, state, dt, cache=nothing)
-    F3D = embed_F_2D_to_3D(Tensors.value(F2D), 1.0)
-    P3D, dP3D_dF3D = _ogden_pk1_tangent(F3D, ps.model)
-    update_state_from_3D!(state, ps.model, F3D, dt)
-    return extract_P_2D(P3D), _ogden_extract_plane_strain_tangent(dP3D_dF3D), state
-end
-
-function material_response(ps::PlaneStress{<:Ogden}, F2D::Tensor{2,2}, state::PlaneStressStateWrapper, dt, cache=nothing)
-    F2D_val = Tensors.value(F2D)
-    F33 = state.F33_previous
-    converged = false
-    last_res = NaN
-
-    for iter in 1:ps.maxiter
-        F3D = embed_F_2D_to_3D(F2D_val, F33)
-        P3D, dP3D_dF3D = _ogden_pk1_tangent(F3D, ps.model)
-        res = P3D[3, 3]
-        last_res = res
-        # Relative to the stress scale, so tol means the same for a soft and a stiff material
-        if abs(res) <= ps.tol * max(norm(P3D), 1.0)
-            converged = true
-            break
-        end
-        dP33_dF33 = dP3D_dF3D[3, 3, 3, 3]
-        if abs(dP33_dF33) <= sqrt(eps(Float64))
-            throw(PlaneStressConvergenceError(:small_newton_derivative, dP33_dF33; residual=res, iterations=iter))
-        end
-        F33 -= res / dP33_dF33
-    end
-
-    converged || throw(PlaneStressConvergenceError(:local_newton_nonconvergence, F33; residual=last_res, iterations=ps.maxiter))
-    state.F33_current = F33
-
-    F3D = embed_F_2D_to_3D(F2D_val, F33)
-    P3D, dP3D_dF3D = _ogden_pk1_tangent(F3D, ps.model)
-    P2D = extract_P_2D(P3D)
-    dP2D_dF2D = condense_tangent_2D(dP3D_dF3D)
-
-    update_state_from_3D!(state.inner, ps.model, F3D, dt)
-    return P2D, dP2D_dF2D, state
-end
+# Opts out of the AbstractHyperelastic hook: AD through the eigen(C) behind it is singular
+# at repeated principal stretches, where this analytic tangent stays finite.
+tangent_source(::Ogden) = material_response

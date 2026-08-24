@@ -8,11 +8,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
-- Unified the material model docstrings: every model documents its `Parameters` and `Keyword arguments` before its `References`. The `compute_PK1_3D` and `update_state_from_3D!` extension points moved from the material model API page to the general API page, next to the other material interface hooks.
+- **Breaking.** `PlaneStrain` and `PlaneStress` now follow the strain measure of the model they wrap instead of hard-coding `FiniteStrain` kinematics and `is_linear == false`. A wrapped `SmallStrain` model is driven by `ε`, as it would be in a 3D analysis of the same model, and stays geometrically linear; results differ from the previous total Lagrangian path at order `‖∇u‖`. Affects `Hooke`, `J2Plasticity` and `FromMaterialModelsBase(...; kinematics=SmallStrain())`.
+- **Breaking.** Materials are reduced through [`material_response`](@ref) by default instead of by differentiating `compute_PK1_3D`. An external model with a hand-written `compute_PK1_3D` hook keeps it by declaring `tangent_source(::MyModel) = compute_PK1_3D`; bundled models are unaffected.
+- **Breaking.** A model wrapped by `PlaneStrain`/`PlaneStress` must declare `kinematics`, which selects the reduction path.
+- **Breaking.** The `PlaneStressStateWrapper` fields `F33_current`/`F33_previous` are renamed to `out33_current`/`out33_previous`.
+- Linear `PlaneStrain`/`PlaneStress` materials are preassembled once instead of being re-evaluated per Newton iteration. `PlaneStrain(Hooke(E, ν))` now reproduces `Hooke2D(E, ν)` exactly, and `PlaneStress(Hooke(E, ν))` reproduces `Hooke2D(E, ν; plane_stress=true)` to rounding.
+- `PlaneStrain(Ogden(...))` and `PlaneStress(Ogden(...))` lost their own wrapper methods and use the generic reduction; results are unchanged.
+- Documentation: The wrappers guide and the developer guide's wrapper hooks section document the new reduction paths.
+
+### Added
+
+- `Reduced(closure, model)` is the single dimension reduction mechanism behind `PlaneStrain{M}` and `PlaneStress{M}`, which remain ordinary types for dispatch.
+- `compute_PK1_3D` and `update_state_from_3D!` are optional for every material model: a finite-strain model implementing `kinematics` and `material_response` is wrappable as it stands, including via `FromMaterialModelsBase(...; kinematics=FiniteStrain())`.
+- `tangent_source(material)` selects whether a finite-strain reduction takes stress and tangent from `material_response` (default) or `compute_PK1_3D` to differentiate a hand-written hook instead.
+- `PlaneStress` of a `SmallStrain` model solves `σ̄₃₃ = 0` without automatic differentiation, warm-starting from the previously converged value.
+- Wrapping an already-reduced material raises an `ArgumentError` at construction.
 
 ### Fixed
 
-- Documentation: the wrapper extension points are required of finite-strain materials only, not of every wrapped material; the `AbstractHyperelastic` wrapper fallback derives the stress from the strain energy `Ψ` rather than from `material_response`; the `Ogden` page no longer documents a `tangent` keyword that the constructor does not accept.
+- Documentation, wrappers guide: the extension points `compute_PK1_3D` and `update_state_from_3D!` are required of finite-strain models only; the `AbstractHyperelastic` fallback derives the stress from the strain energy `Ψ`, not from `material_response`.
+- Documentation, Ogden page: removed the nonexisting `tangent` keyword.
 
 ## [0.1.0] - 2026-08-09
 

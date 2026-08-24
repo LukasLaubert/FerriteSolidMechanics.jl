@@ -23,6 +23,8 @@ mutable struct VEPD_Detrez2010_OptimizedState <: AbstractMaterialState
     previous_Cv::Vector{SymmetricTensor{2,3,Float64,6}}
 end
 
+kinematics(::VEPD_Detrez2010_Optimized) = FiniteStrain()
+
 function create_state(mat::VEPD_Detrez2010_Optimized)
     Fp = one(Tensor{2,3}); p = 0.0
     Cv = [one(SymmetricTensor{2,3}) for _ in 1:length(mat.G)]
@@ -120,6 +122,8 @@ function _compute_stress_qp(mp::VEPD_Detrez2010_Optimized, cellvalues, alphavalu
 end
 
 # 2D wrapper interface for VEPD_Detrez2010_Optimized
+tangent_source(::VEPD_Detrez2010_Optimized) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEPD_Detrez2010_Optimized, F::Tensor{2,3,T}, dt, state::VEPD_Detrez2010_OptimizedState) where T
     return compute_vepd_PK1_Opt(F, dt, mp, state)
 end

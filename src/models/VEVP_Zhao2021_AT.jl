@@ -141,6 +141,9 @@ end
 
 is_linear(::VEVP_Zhao2021_AT) = false
 
+# Needed despite the hand-written element: the wrappers select their path from it
+kinematics(::VEVP_Zhao2021_AT) = FiniteStrain()
+
 function create_state(mat::VEVP_Zhao2021_AT)
     NV = mat.vevp_NV
     muV = mat.vevp_muV
@@ -588,6 +591,10 @@ end
 function _unsupported_zhao_at_wrapper()
     throw(ArgumentError("VEVP_Zhao2021_AT does not currently support the generic PlaneStrain/PlaneStress AD wrapper path. PlaneStrain has a specialized analytical-tangent assembly path; PlaneStress is not implemented. Use VEVP_Zhao2021_AD for PlaneStress or other generic wrapped 2D analyses."))
 end
+
+# Routes the generic wrappers to the hook below, which reports the unsupported path:
+# this model has no 3D material_response to reduce a tangent from.
+tangent_source(::VEVP_Zhao2021_AT) = compute_PK1_3D
 
 function compute_PK1_3D(mp::VEVP_Zhao2021_AT, F::Tensor{2,3,T}, dt, state::VEVP_Zhao2021_ATState) where T
     return _unsupported_zhao_at_wrapper()

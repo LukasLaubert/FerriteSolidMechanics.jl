@@ -42,7 +42,7 @@ For stateless material models the call is a no-op.
 The bundled models do not reject steps themselves.
 If you implement line search or adaptive time stepping in your outer loop and want to roll the material state back, call `revert_states!(assembler)`, which iterates over all quadrature point states and calls `revert_state!`.
 
-The `PlaneStress` wrapper additionally remembers `F33_previous`, and the underlying `revert_state!` method on `PlaneStressStateWrapper` restores it.
+The `PlaneStress` wrapper additionally remembers `out33_previous`, and the underlying `revert_state!` method on `PlaneStressStateWrapper` restores it.
 
 ### How do I reduce `dt` after local material nonconvergence?
 
@@ -66,27 +66,24 @@ All ranks must then reject the step collectively.
 
 ### What is the difference between `Hooke2D` and `PlaneStrain(Hooke)`?
 
-`Hooke2D` is a direct 2D analytical form – it takes `(E, ν)` and builds the appropriate 2D stiffness tensor (plane strain by default; `plane_stress=true` for the analytical plane stress matrix).
-It has no internal state and uses `is_linear == true`.
+`Hooke2D` is a direct 2D analytical form and the faster path. It builds the appropriate 2D stiffness tensor from the given `(E, ν)` (plane strain by default; `plane_stress=true` for the analytical plane stress matrix).
 
-`PlaneStrain(Hooke)` wraps the 3D `Hooke` and reduces it to plane strain by embedding the 2D gradient into 3D (`F̄₃₃ = 1`), calling `compute_PK1_3D`, and extracting the in-plane part.
-The wrapper always reports `is_linear == false` because the generic element path is unaware that the wrapped model
-is in fact linear.
+`PlaneStrain(Hooke)` wraps the 3D `Hooke`, embeds the 2D strain with `ε̄₃₃ = 0`, evaluates the 3D law, and restricts the tangent.
+`PlaneStrain(Hooke(E, ν))` and `Hooke2D(E, ν)` produce bitwise identical `K` and `r`, and `PlaneStress(Hooke(E, ν))` matches `Hooke2D(E, ν; plane_stress=true)` to rounding.
 
-For a linear problem, hence prefer using `Hooke2D`.
-It avoids the AD overhead of the `PlaneStrain` wrapper and the assembler preassembles its stiffness into the static `K_linear`.
+### When is `PlaneStress` treated as nonlinear?
 
-### Why is `PlaneStress` always treated as nonlinear?
+Whenever the tangent it hands to the assembler depends on the deformation, which follows from the kinematics of the wrapped model:
 
-Because it has to solve for the out-of-plane stretch `F̄₃₃` at every quadrature point such that the 3D PK1 satisfies `P̄₃₃ = 0`.
-The local Newton iteration runs inside the wrapper's `material_response` at every quadrature point, with configurable controls (`PlaneStress(model; maxiter=20, tol=1e-10)`).
-The wrapper therefore reports `is_linear == false` even when the wrapped 3D material is linearly elastic.
-Consequently, `K_linear` is never filled for cells using `PlaneStress`.
+- **`FiniteStrain`**: always nonlinear. The wrapper solves for `F̄₃₃` such that `P̄₃₃ = 0` and condenses `∂P̄/∂F̄`; both depend on `F`, so the cell is never preassembled.
+- **`SmallStrain`**: nonlinear only if the model is. The wrapper solves for `ε̄₃₃` such that `σ̄₃₃ = 0` using the model's own `∂σ₃₃/∂ε₃₃`. For a linear model that constraint is affine, so the condensed tangent is constant, `is_linear` is forwarded, and the cells are preassembled.
 
 If the local Newton solve does not converge, or if the local derivative needed for the Newton update or tangent condensation is too small, assembly raises a `PlaneStressConvergenceError` instead of committing a non-converged plane stress state.
 Use `try_stiffness_matrix` when an outer load step controller should receive a failure flag and reduce `dt` instead of handling an exception.
 
 ### `PlaneStress` is slow. What can I do?
+
+This concerns the finite-strain path, where every quadrature point runs a local Newton solve.
 
 The practical options to speed up the computations are:
 
@@ -94,6 +91,7 @@ The practical options to speed up the computations are:
    A looser tolerance requires fewer iterations per quadrature point, which speeds up the evaluation at the cost of satisfying the out-of-plane zero-stress condition less accurately.
 2. **Implement a direct 2D analytical formulation.** If the plane stress equations for your material can be derived analytically, write a custom 2D material model (e.g. `My2DMaterial <: AbstractMaterial`) that directly evaluates the 2D stress and tangent.
    This bypasses the numerical condensation and is compatible with the assembler.
+   For linear elasticity this exists as `Hooke2D(E, ν; plane_stress=true)`.
 
 ### My stress output looks like it dropped/increased a factor. What happened?
 

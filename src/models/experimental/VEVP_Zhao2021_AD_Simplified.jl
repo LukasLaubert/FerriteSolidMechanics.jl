@@ -56,6 +56,7 @@ end
 ##########################
 
 is_linear(::VEVP_Zhao2021_AD_Simplified) = false
+kinematics(::VEVP_Zhao2021_AD_Simplified) = FiniteStrain()
 
 function create_state(mat::VEVP_Zhao2021_AD_Simplified)
     NV = mat.vevp_NV
@@ -182,6 +183,8 @@ function _compute_stress_qp(mp::VEVP_Zhao2021_AD_Simplified, cellvalues, alphava
 end
 
 # 2D wrapper interface for VEVP_Zhao2021_AD_Simplified
+tangent_source(::VEVP_Zhao2021_AD_Simplified) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEVP_Zhao2021_AD_Simplified, F::Tensor{2,3,T}, dt, state::VEVP_Zhao2021_AD_SimplifiedState) where T
     return compute_vevp_zhao_PK1(F, dt, mp, state)
 end

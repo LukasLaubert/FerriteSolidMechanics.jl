@@ -65,7 +65,7 @@ create_state(::AbstractMaterial) = NoState()
 
 Commit one converged quadrature point state at the end of a load or time step.
 
-`update_state!` either mutates a mutable state in place and returns `nothing`, or returns a new `AbstractMaterialState` for an immutable or replacement-style state.
+`update_state!` either mutates a mutable state in place and returns `nothing`, or returns a new `AbstractMaterialState` for an immutable state.
 [`update_states!`](@ref) stores a returned state back into the assembler state vector.
 """
 update_state!(::AbstractMaterialState) = nothing
@@ -75,7 +75,7 @@ update_state!(::AbstractMaterialState) = nothing
 
 Restore one quadrature point state to the previously committed value.
 
-`revert_state!` either mutates a mutable state in place and returns `nothing`, or returns a new state value for a replacement-style state.
+`revert_state!` either mutates a mutable state in place and returns `nothing`, or returns a new state value for an immutable state.
 A caller that owns the state container is responsible for storing that returned value.
 """
 revert_state!(::AbstractMaterialState) = nothing
@@ -158,10 +158,21 @@ struct FiniteStrain <: AbstractKinematics end
 
 Declare the strain measure of a material: [`SmallStrain`](@ref) or [`FiniteStrain`](@ref).
 
-> **Extension point.** Every material that uses the generic element routine, meaning every material that implements [`material_response`](@ref), must define `kinematics`.
-> A material that provides its own [`_assemble_element!`](@ref) method does not need it.
+> **Extension point.** Every material that uses the generic element routine, meaning every model that implements [`material_response`](@ref), must define `kinematics`.
+> Only a material that provides solely its own [`_assemble_element!`](@ref) method, and is not meant to be wrapped, may omit it.
 """
-kinematics(mp::AbstractMaterial) = throw(ArgumentError("$(typeof(mp)) defines neither kinematics()/material_response() nor a custom _assemble_element! method. Implement material_response + kinematics (recommended), or a custom element routine."))
+kinematics(mp::AbstractMaterial) = throw(ArgumentError("$(typeof(mp)) defines neither kinematics()/material_response() nor a custom _assemble_element! method. Implement material_response + kinematics (recommended), or a custom element routine. Also PlaneStrain/PlaneStress wrappers select their reduction path from it: add `kinematics(::$(nameof(typeof(mp)))) = FiniteStrain()` for a model that works on F, or `SmallStrain()` for one that works on ε."))
+
+const _KINEMATICS_FALLBACK = which(kinematics, Tuple{AbstractMaterial})
+
+"""
+    _declared_kinematics(material) -> AbstractKinematics or nothing
+
+Return `kinematics(material)`, or `nothing` when the material declares none, so a caller can ask without provoking the fallback's error.
+It calls `which`, so it belongs in setup code and never in an element loop.
+"""
+_declared_kinematics(mp::AbstractMaterial) =
+    which(kinematics, Tuple{typeof(mp)}) === _KINEMATICS_FALLBACK ? nothing : kinematics(mp)
 
 """
     AbstractTangentSymmetry
@@ -218,7 +229,9 @@ A typical material implements `material_response`, [`kinematics`](@ref), and, fo
 
 # Arguments
 - `ε_or_F`: strain measure matching `kinematics(material)` – `ε::SymmetricTensor{2,dim}` for [`SmallStrain`](@ref), `F::Tensor{2,dim}` for [`FiniteStrain`](@ref)
-- `state`: the quadrature point state object, `NoState()` for a stateless material. Read the committed history from it, by convention the `previous`-side fields. Do not commit.
+- `state`: the quadrature point state object, `NoState()` for a stateless material.
+  Read the committed history from it, by convention the `previous`-side fields.
+  Do not commit.
 - `dt`: time increment of the current step, where `0.0` freezes viscous flow
 - `cache`: scratch object from [`allocate_material_cache`](@ref), or `nothing`
 
@@ -370,27 +383,35 @@ function _compute_stress_qp end
 
 # Shared interface for 2D wrappers (PlaneStrain/PlaneStress)
 """
+    tangent_source(material) -> Function
+
+Select where [`PlaneStrain`](@ref) and [`PlaneStress`](@ref) take the 3D stress and tangent of a [`FiniteStrain`](@ref) material from.
+
+Defaults to [`material_response`](@ref), whose tangent the wrappers restrict (plane strain) or condense (plane stress) directly.
+Returning [`compute_PK1_3D`](@ref) instead makes them differentiate that hook, which is faster when the material's own 3D tangent is expensive to form.
+It is a separate declaration because a generic fallback for `compute_PK1_3D` exists, so its presence alone cannot express the intent.
+A [`SmallStrain`](@ref) material ignores this and is always reduced from `material_response`.
+"""
+tangent_source(::AbstractMaterial) = material_response
+
+"""
     compute_PK1_3D(material, F, dt, state)
 
 Return the 3D first Piola-Kirchhoff stress for the dimensionality wrappers.
 
-> **Extension point.** A cross-package hook.
-> A [`FiniteStrain`](@ref) material must provide a method to be wrapped by [`PlaneStrain`](@ref) or [`PlaneStress`](@ref).
-> A [`SmallStrain`](@ref) material requires no method, because a fallback maps the stress returned by [`material_response`](@ref) to `P`.
-> An [`AbstractHyperelastic`](@ref) subtype requires none either, because a fallback derives `P` from the strain energy `Ψ`.
+> **Extension point.** A cross-package hook, optional for every material.
+> The wrappers reach it only when the material declares [`tangent_source`](@ref)` = compute_PK1_3D`, and differentiate it for the reduced tangent.
+> An [`AbstractHyperelastic`](@ref) subtype declares it and derives `P` from the strain energy `Ψ`.
 """
 function compute_PK1_3D end
 
 """
     update_state_from_3D!(state, material, F, dt)
 
-Update a wrapped material state after a 3D constitutive evaluation.
+Write a wrapped material's current/trial variables for the converged 3D deformation gradient `F`; for an immutable state, return its updated value.
 
-> **Extension point.** A cross-package hook.
-> A [`FiniteStrain`](@ref) material must provide a method to be wrapped by [`PlaneStrain`](@ref) or [`PlaneStress`](@ref).
-> A [`SmallStrain`](@ref) material requires no method, because a fallback takes the trial state from [`material_response`](@ref).
-> An [`AbstractHyperelastic`](@ref) subtype requires none either, because it is stateless and the fallback performs no update.
-> The method writes the material's current/trial variables for the converged 3D deformation gradient `F`, and a replacement-style state may return a new state value.
+> **Extension point.** A cross-package hook, optional for every material model.
+> The fallback takes the trial state from [`material_response`](@ref) using the declared strain measure, and performs no update for a stateless material.
 > The history commit still happens through `update_state!` and [`update_states!`](@ref).
 """
 function update_state_from_3D! end
@@ -452,7 +473,8 @@ create_alpha_values(::Nothing, cellvalues) = nothing
 
 Compute the deformation gradient `F = I + ∇u` at quadrature point `qp` from the given `cellvalues` and the element-local displacement vector `u_local`.
 
-`cellvalues` is a Ferrite `CellValues`. `qp` is the quadrature point index.
+`cellvalues` is a Ferrite `CellValues`.
+`qp` is the quadrature point index.
 `u_local` is the displacement vector restricted to the current cell, in the order returned by `celldofs(cell)`.
 
 Returns a `Tensor{2,dim}` with the element type of `u_local`, where `dim` is the spatial dimension.

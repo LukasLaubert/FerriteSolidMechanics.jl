@@ -6,6 +6,13 @@ using Tensors
 
 struct NonConvergingPlaneStressMaterial <: AbstractMaterial end
 
+# The wrappers read the wrapped model's kinematics to select their reduction path,
+# so a wrapper-only stub declares it as well
+FerriteSolidMechanics.kinematics(::NonConvergingPlaneStressMaterial) = FiniteStrain()
+
+# Hook-only stubs: they carry no material_response, so they must claim the hook path
+FerriteSolidMechanics.tangent_source(::NonConvergingPlaneStressMaterial) = compute_PK1_3D
+
 function FerriteSolidMechanics.compute_PK1_3D(::NonConvergingPlaneStressMaterial, F::Tensor{2,3,T}, dt, state) where T
     return Tensor{2,3,T}((zero(T), zero(T), zero(T),
                          zero(T), zero(T), zero(T),
@@ -16,6 +23,10 @@ FerriteSolidMechanics.update_state_from_3D!(state, ::NonConvergingPlaneStressMat
 
 struct SlowPlaneStressMaterial <: AbstractMaterial end
 
+FerriteSolidMechanics.kinematics(::SlowPlaneStressMaterial) = FiniteStrain()
+
+FerriteSolidMechanics.tangent_source(::SlowPlaneStressMaterial) = compute_PK1_3D
+
 function FerriteSolidMechanics.compute_PK1_3D(::SlowPlaneStressMaterial, F::Tensor{2,3,T}, dt, state) where T
     return Tensor{2,3,T}((zero(T), zero(T), zero(T),
                          zero(T), zero(T), zero(T),
@@ -25,6 +36,30 @@ end
 FerriteSolidMechanics.update_state_from_3D!(state, ::SlowPlaneStressMaterial, F, dt) = nothing
 
 const WRAPPER_ZHAO_ARGS = (1.0, 100.0, 2, 0.1, 0.1, 1.0, 0.5, 1.0, 10.0, 1.0, 1.0, 1.0, 10.0, 1.0)
+
+# Declares kinematics and material_response only: no compute_PK1_3D, no
+# update_state_from_3D!, and not an AbstractHyperelastic, so it reaches the fallbacks
+struct HookFreeNeoHooke <: AbstractMaterial
+    inner::NeoHooke
+end
+
+FerriteSolidMechanics.kinematics(::HookFreeNeoHooke) = FiniteStrain()
+
+FerriteSolidMechanics.material_response(m::HookFreeNeoHooke, F::Tensor{2,3}, state, dt, cache=nothing) =
+    material_response(m.inner, F, state, dt, cache)
+
+# Stands in for a user model that specializes the wrapper itself
+struct WrapperSpecializedModel <: AbstractMaterial
+    scale::Float64
+end
+
+FerriteSolidMechanics.kinematics(::WrapperSpecializedModel) = FiniteStrain()
+
+FerriteSolidMechanics.material_response(ps::PlaneStrain{WrapperSpecializedModel}, F2D::Tensor{2,2}, state, dt, cache=nothing) =
+    (ps.model.scale * F2D, ps.model.scale * one(Tensor{4,2}), state)
+
+FerriteSolidMechanics.material_response(ps::PlaneStress{WrapperSpecializedModel}, F2D::Tensor{2,2}, state, dt, cache=nothing) =
+    (ps.closure.tol * F2D, Float64(ps.closure.maxiter) * one(Tensor{4,2}), state)
 
 function _single_element_response(mat, dim; u_max=1e-5, plane_stress=false)
     grid = dim == 2 ? generate_grid(Quadrilateral, (1, 1)) : generate_grid(Hexahedron, (1, 1, 1))
@@ -170,4 +205,265 @@ end
             @test all(isfinite, r)
         end
     end
+end
+
+# A 2D problem with a genuinely non-diagonal deformation. Under a diagonal stretch the
+# geometrically linear and the total-Lagrangian forms coincide, so a shear component is
+# what makes the two formulations distinguishable at all.
+function _sheared_plane_problem(; nx=4, ny=3)
+    grid = generate_grid(Quadrilateral, (nx, ny), Vec(0.0, 0.0), Vec(4.0, 2.0))
+    dh = DofHandler(grid)
+    add!(dh, :u, Lagrange{RefQuadrilateral,1}()^2)
+    close!(dh)
+    ch = ConstraintHandler(dh)
+    add!(ch, Dirichlet(:u, getfacetset(grid, "left"), (x, t) -> [0.0, 0.0], [1, 2]))
+    add!(ch, Dirichlet(:u, getfacetset(grid, "right"), (x, t) -> [2.0e-3 * t, 8.0e-3 * t], [1, 2]))
+    close!(ch)
+    update!(ch, 1.0)
+    u = zeros(ndofs(dh))
+    apply!(u, ch)
+    return dh, ch, u
+end
+
+@testset "wrappers preserve the wrapped model's kinematics and linearity" begin
+    E, ν = 210.0e3, 0.3
+    # VEVP_Zhao2021_AT assembles its own element and is reachable only through a wrapper,
+    # so its kinematics declaration is load-bearing rather than decorative
+    for (mp, kin, linear) in ((Hooke(E, ν), SmallStrain, true),
+                              (J2Plasticity(E, ν, 200.0, 1.0e4), SmallStrain, false),
+                              (NeoHooke(100.0, 0.3), FiniteStrain, false),
+                              (Ogden([1.2, 0.4], [2.0, -1.3], 50.0), FiniteStrain, false),
+                              (VEVP_Zhao2021_AT(WRAPPER_ZHAO_ARGS...), FiniteStrain, false))
+        @test kinematics(PlaneStrain(mp)) isa kin
+        @test kinematics(PlaneStress(mp)) isa kin
+        @test is_linear(PlaneStrain(mp)) == linear
+        # PlaneStress condenses to a constant tangent only when the constraint is affine
+        @test is_linear(PlaneStress(mp)) == (linear && kin === SmallStrain)
+    end
+
+    # A linear wrapper must reach the preassembled path, not merely claim it
+    dh, ch, _ = _sheared_plane_problem()
+    for mat in (PlaneStrain(Hooke(E, ν)), PlaneStress(Hooke(E, ν)))
+        fem = create_assembler(mat, dh, ch)
+        @test length(fem.linear_cells) == getncells(dh.grid)
+        @test isempty(fem.nonlinear_cells)
+    end
+    @test isempty(create_assembler(PlaneStrain(NeoHooke(100.0, 0.3)), dh, ch).linear_cells)
+
+    # PlaneStress wraps the state under both kinematics; PlaneStrain never does
+    @test create_state(PlaneStress(Hooke(E, ν))) isa FerriteSolidMechanics.PlaneStressStateWrapper
+    @test create_state(PlaneStress(NeoHooke(100.0, 0.3))) isa FerriteSolidMechanics.PlaneStressStateWrapper
+    @test create_state(PlaneStress(Hooke(E, ν))).out33_current == 0.0
+    @test create_state(PlaneStress(NeoHooke(100.0, 0.3))).out33_current == 1.0
+    @test create_state(PlaneStrain(Hooke(E, ν))) isa NoState
+end
+
+@testset "wrapped linear elasticity reproduces the analytical 2D materials" begin
+    E, ν = 210.0e3, 0.3
+    dh, ch, u = _sheared_plane_problem()
+
+    # K and r are the only observables that can tell the two formulations apart: the Cauchy
+    # stress from compute_stresses is identical under both, so it provably cannot detect this.
+    for (wrapped, native, tol) in ((PlaneStrain(Hooke(E, ν)), Hooke2D(E, ν; plane_stress=false), 0.0),
+                                   (PlaneStress(Hooke(E, ν)), Hooke2D(E, ν; plane_stress=true), 1.0e-12))
+        fem_w = create_assembler(wrapped, dh, ch)
+        fem_n = create_assembler(native, dh, ch)
+        Kw, rw = stiffness_matrix(fem_w, u; dt=0.0)
+        Kw = copy(Kw); rw = copy(rw)
+        Kn, rn = stiffness_matrix(fem_n, u; dt=0.0)
+        # tol=0 for plane strain; plane stress differs only by condensed-vs-Voigt rounding
+        @test maximum(abs, Kw.nzval .- Kn.nzval) <= tol * maximum(abs, Kn.nzval)
+        @test maximum(abs, rw .- rn) <= tol * max(maximum(abs, rn), eps())
+    end
+end
+
+@testset "wrappers satisfy the analytical plane strain and plane stress conditions" begin
+    E, ν = 210.0e3, 0.3
+    hooke = Hooke(E, ν)
+    j2_elastic = J2Plasticity(E, ν, 1.0e9, 1.0e4)    # yield stress out of reach
+    j2_plastic = J2Plasticity(E, ν, 50.0, 1.0e4)     # yields at these strains
+    strains = (SymmetricTensor{2,2}((1.0e-4, 0.3e-4, -0.6e-4)),
+               SymmetricTensor{2,2}((5.0e-3, 1.2e-3, -2.0e-3)))
+
+    @testset "plane-strain, small-strain" begin
+        for mp in (hooke, j2_elastic, j2_plastic), ε2D in strains
+            ε3D = FerriteSolidMechanics.embed_eps_2D_to_3D(ε2D)
+            @test ε3D[3, 3] == 0.0 && ε3D[1, 3] == 0.0 && ε3D[2, 3] == 0.0
+
+            # No condensation on this path: the in-plane tangent is D3D restricted, exactly
+            _, D3D, _ = material_response(mp, ε3D, create_state(mp), 1.0)
+            _, D2D, _ = material_response(PlaneStrain(mp), ε2D, create_state(mp), 1.0)
+            @test all(D2D[i, j, k, l] == D3D[i, j, k, l] for i in 1:2, j in 1:2, k in 1:2, l in 1:2)
+        end
+        # σ₃₃ = ν(σ₁₁+σ₂₂) is an isotropic linear elastic identity, so only the elastic
+        # branches are asserted; the plastic one legitimately violates it
+        for mp in (hooke, j2_elastic), ε2D in strains
+            σ3D, _, _ = material_response(mp, FerriteSolidMechanics.embed_eps_2D_to_3D(ε2D), create_state(mp), 1.0)
+            @test σ3D[3, 3] ≈ ν * (σ3D[1, 1] + σ3D[2, 2]) atol = 1.0e-9 * max(norm(σ3D), 1.0)
+        end
+    end
+
+    @testset "plane-stress, small-strain" begin
+        # σ₃₃ itself is the property under test and the 2D return drops it, so this reads
+        # the 3D response the closure converged on
+        resolve(mp, ε2D) = FerriteSolidMechanics._resolve_eps_3D(
+            PlaneStress(mp).closure, mp, ε2D, create_state(mp), 1.0, nothing)
+        for mp in (hooke, j2_elastic, j2_plastic), ε2D in strains
+            σ3D, _, _ = resolve(mp, ε2D)
+            @test abs(σ3D[3, 3]) <= 1.0e-8 * max(norm(σ3D), 1.0)
+        end
+        # the solve must land on the textbook ε₃₃ = -ν/(1-ν)(ε₁₁+ε₂₂) where that applies
+        for mp in (hooke, j2_elastic), ε2D in strains
+            ε33 = -ν / (1 - ν) * (ε2D[1, 1] + ε2D[2, 2])
+            σ_analytic, _, _ = material_response(mp, FerriteSolidMechanics.embed_eps_2D_to_3D(ε2D, ε33), create_state(mp), 1.0)
+            @test abs(σ_analytic[3, 3]) <= 1.0e-8 * max(norm(σ_analytic), 1.0)
+            σ_solved, _, _ = resolve(mp, ε2D)
+            @test σ_solved ≈ σ_analytic
+            # the public 2D return is the in-plane part of that same 3D state
+            σ2D, _, _ = material_response(PlaneStress(mp), ε2D, create_state(mp), 1.0)
+            @test σ2D ≈ SymmetricTensor{2,2}((σ_analytic[1, 1], σ_analytic[2, 1], σ_analytic[2, 2]))
+        end
+    end
+
+    # Hyperelastic, damage and viscoelastic-viscoplastic models all take the finite-strain
+    # path, where the out-of-plane component is solved rather than prescribed
+    @testset "finite strain paths" begin
+        cases = ((NeoHooke(100.0, 0.3), 5.0e-2),
+                 (ArrudaBoyce(2.0, 60.0, 20.0), 5.0e-2),
+                 (VEPD_Detrez2010(200.0, 0.3, 10.0, 5.0, 0.1, 1.0, 1.0, 1.0, 10.0, [10.0, 5.0], [0.5, 2.0]), 1.0e-2),
+                 (VEVP_Zhao2021_AD(WRAPPER_ZHAO_ARGS...), 1.0e-2))
+        for (mp, s) in cases
+            F2D = one(Tensor{2,2}) + s * Tensor{2,2}((1.0, 0.6, -0.4, 0.8))
+            # plane strain: F̄₃₃ = 1 with no out-of-plane shear ⇒ E₃₃ vanishes exactly
+            F3D = FerriteSolidMechanics.embed_F_2D_to_3D(F2D, 1.0)
+            @test symmetric(0.5 * (F3D' ⋅ F3D - one(F3D)))[3, 3] == 0.0
+
+            state = create_state(PlaneStress(mp))
+            material_response(PlaneStress(mp), F2D, state, 1.0)
+            F3D_ps = FerriteSolidMechanics.embed_F_2D_to_3D(F2D, state.out33_current)
+            P3D = Tensor{2,3}(compute_PK1_3D(mp, F3D_ps, 1.0, state.inner))
+            σ3D = (P3D ⋅ F3D_ps') / det(F3D_ps)
+            @test abs(σ3D[3, 3]) <= 1.0e-8 * max(norm(σ3D), 1.0)
+        end
+    end
+
+    # A wrong MajorSymmetric claim would silently corrupt ke, so pin the property itself
+    @testset "reduced tangents keep the declared major symmetry" begin
+        for mp in (hooke, j2_plastic), W in (PlaneStrain, PlaneStress)
+            @test tangent_symmetry(W(mp)) === tangent_symmetry(mp)
+            _, D, _ = material_response(W(mp), strains[2], create_state(mp), 1.0)
+            @test D ≈ permutedims(D, (3, 4, 1, 2))
+        end
+    end
+end
+
+@testset "wrapping an already-reduced material is rejected at construction" begin
+    hooke = Hooke(210.0e3, 0.3)
+    @test_throws ArgumentError PlaneStrain(PlaneStrain(hooke))
+    @test_throws ArgumentError PlaneStrain(PlaneStress(hooke))
+    @test_throws ArgumentError PlaneStress(PlaneStrain(hooke))
+    @test_throws ArgumentError PlaneStress(PlaneStress(hooke))
+    @test_throws ArgumentError PlaneStress(PlaneStrain(hooke); tol=1.0e-8)
+end
+
+@testset "a finite-strain model wraps without the 3D hooks" begin
+    ref = NeoHooke(100.0, 0.3)
+    hook_free = HookFreeNeoHooke(ref)
+    F2D = one(Tensor{2,2}) + 2.0e-2 * Tensor{2,2}((1.0, 0.6, -0.4, 0.8))
+
+    # both hooks must resolve to the generic fallback, not to a method of this model
+    @test which(compute_PK1_3D, Tuple{HookFreeNeoHooke,Tensor{2,3,Float64},Float64,NoState}) ===
+          which(compute_PK1_3D, Tuple{AbstractMaterial,Tensor{2,3,Float64},Float64,NoState})
+    @test which(update_state_from_3D!, Tuple{NoState,HookFreeNeoHooke,Tensor{2,3,Float64},Float64}) ===
+          which(update_state_from_3D!, Tuple{NoState,AbstractMaterial,Tensor{2,3,Float64},Float64})
+
+    # the fallback must reproduce the hooked path, not merely run
+    for W in (PlaneStrain, PlaneStress)
+        P_ref, dP_ref, _ = material_response(W(ref), F2D, create_state(W(ref)), 1.0)
+        P_new, dP_new, _ = material_response(W(hook_free), F2D, create_state(W(hook_free)), 1.0)
+        @test P_new ≈ P_ref rtol = 1.0e-10
+        @test dP_new ≈ dP_ref rtol = 1.0e-8
+    end
+
+    # and it must satisfy the plane stress condition it was solved for
+    state = create_state(PlaneStress(hook_free))
+    material_response(PlaneStress(hook_free), F2D, state, 1.0)
+    F3D = FerriteSolidMechanics.embed_F_2D_to_3D(F2D, state.out33_current)
+    P3D = Tensor{2,3}(compute_PK1_3D(hook_free, F3D, 1.0, state.inner))
+    σ3D = (P3D ⋅ F3D') / det(F3D)
+    @test abs(σ3D[3, 3]) <= 1.0e-8 * max(norm(σ3D), 1.0)
+end
+
+@testset "a hook-free model reduces by consuming its own 3D tangent" begin
+    ref = NeoHooke(100.0, 0.3)
+    hook_free = HookFreeNeoHooke(ref)
+    F2D = one(Tensor{2,2}) + 2.0e-2 * Tensor{2,2}((1.0, 0.6, -0.4, 0.8))
+
+    # the default is what routes a hook-free model away from the AD path
+    @test tangent_source(hook_free) === material_response
+    @test which(tangent_source, Tuple{HookFreeNeoHooke}) === which(tangent_source, Tuple{AbstractMaterial})
+
+    # and it must reach the tangent-reducing method, not the AD one
+    @test which(FerriteSolidMechanics._reduce_plane_strain,
+                Tuple{typeof(material_response),HookFreeNeoHooke,Tensor{2,2,Float64},NoState,Float64,Nothing}) !==
+          which(FerriteSolidMechanics._reduce_plane_strain,
+                Tuple{typeof(compute_PK1_3D),NeoHooke,Tensor{2,2,Float64},NoState,Float64,Nothing})
+
+    for W in (PlaneStrain, PlaneStress)
+        P_ref, dP_ref, _ = material_response(W(ref), F2D, create_state(W(ref)), 1.0)
+        P_new, dP_new, _ = material_response(W(hook_free), F2D, create_state(W(hook_free)), 1.0)
+        @test P_new ≈ P_ref rtol = 1.0e-12
+        @test dP_new ≈ dP_ref rtol = 1.0e-12
+    end
+end
+
+# AD through eigen(C) divides by (λa - λb), so the AD paths return NaN here while the
+# analytic tangent Ogden reports through material_response stays finite
+@testset "Ogden stays finite at repeated principal stretches" begin
+    mp = Ogden([1.2, 0.4], [2.0, -1.3], 50.0)
+    for F2D in (one(Tensor{2,2}), 1.10 * one(Tensor{2,2}), 0.95 * one(Tensor{2,2}))
+        for W in (PlaneStrain, PlaneStress)
+            w = W(mp)
+            P, dP, _ = material_response(w, F2D, create_state(w), 1.0)
+            @test all(isfinite, P.data)
+            @test all(isfinite, dP.data)
+        end
+        # the equibiaxial plane stress solve must actually satisfy P̄₃₃ = 0
+        state = create_state(PlaneStress(mp))
+        material_response(PlaneStress(mp), F2D, state, 1.0)
+        F3D = FerriteSolidMechanics.embed_F_2D_to_3D(F2D, state.out33_current)
+        P3D = Tensor{2,3}(compute_PK1_3D(mp, F3D, 1.0, NoState()))
+        @test abs(P3D[3, 3]) <= 1.0e-8 * max(norm(P3D), 1.0)
+    end
+end
+
+@testset "a model may specialize the wrapper through the aliases" begin
+    F2D = one(Tensor{2,2}) + 1.0e-2 * Tensor{2,2}((1.0, 0.6, -0.4, 0.8))
+
+    # the specialization must be selected, and must reach both .model and .closure
+    mp = WrapperSpecializedModel(3.0)
+    P, D, _ = material_response(PlaneStrain(mp), F2D, NoState(), 1.0)
+    @test P == 3.0 * F2D
+    @test D == 3.0 * one(Tensor{4,2})
+    P, D, _ = material_response(PlaneStress(mp; tol=1.0e-7, maxiter=9), F2D, NoState(), 1.0)
+    @test P == 1.0e-7 * F2D
+    @test D == 9.0 * one(Tensor{4,2})
+
+    # Ogden owns no wrapper method any more: it goes through the same generic entry
+    # point as every other model, and picks its path with the strategy trait instead
+    state_type = FerriteSolidMechanics.PlaneStressStateWrapper{NoState}
+    @test which(material_response, Tuple{PlaneStrain{Ogden{2}},Tensor{2,2,Float64},NoState,Float64,Nothing}) ===
+          which(material_response, Tuple{PlaneStrain{NeoHooke},Tensor{2,2,Float64},NoState,Float64,Nothing})
+    @test which(material_response, Tuple{PlaneStress{Ogden{2}},Tensor{2,2,Float64},state_type,Float64,Nothing}) ===
+          which(material_response, Tuple{PlaneStress{NeoHooke},Tensor{2,2,Float64},state_type,Float64,Nothing})
+    @test tangent_source(Ogden([1.2, 0.4], [2.0, -1.3], 50.0)) === material_response
+    @test tangent_source(NeoHooke(100.0, 0.3)) === compute_PK1_3D
+
+    # PlaneStrain{VEVP_Zhao2021_AT} keeps its own element routine
+    zhao_at = VEVP_Zhao2021_AT(WRAPPER_ZHAO_ARGS...)
+    @test which(_assemble_element!, Tuple{Matrix{Float64},Vector{Float64},Vector{<:AbstractMaterialState},
+                                          PlaneStrain{VEVP_Zhao2021_AT},Any,Any,Vector{Float64},Float64}) !==
+          which(_assemble_element!, Tuple{Matrix{Float64},Vector{Float64},Vector{<:AbstractMaterialState},
+                                          PlaneStrain{NeoHooke},Any,Any,Vector{Float64},Float64})
+    @test kinematics(PlaneStrain(zhao_at)) isa FiniteStrain
 end

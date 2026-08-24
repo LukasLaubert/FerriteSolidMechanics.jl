@@ -27,8 +27,6 @@ VEVP_MOAMMM
 ## Dimensionality wrappers
 
 The `PlaneStrain` and `PlaneStress` wrappers turn a 3D material model into a 2D one, with the mathematical details explained on the [Wrappers](wrappers.md) page.
-A bundled model requires no further preparation before it is wrapped.
-A custom 3D model becomes wrappable through the `compute_PK1_3D` and `update_state_from_3D!` extension points, which are documented with the rest of the material interface on the [General API](api.md) page.
 
 ```@docs
 PlaneStrain

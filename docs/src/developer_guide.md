@@ -95,7 +95,7 @@ Some capabilities, however, depend on the material model or wrapper explicitly s
 | Linear preassembly | `is_linear(material) = true` |
 | Symmetric-tangent fast path | `tangent_symmetry(material) = MajorSymmetric()`, for small-strain materials whose `D` satisfies `D[i,j,k,l] == D[k,l,i,j]` |
 | Rate dependence | The material update must actually use `dt` |
-| Generic `PlaneStrain` / `PlaneStress` wrappers | `compute_PK1_3D` and `update_state_from_3D!` for the wrapped 3D material (derived automatically from `material_response` for any `SmallStrain` material model and from the strain energy `Ψ` for `AbstractHyperelastic` subtypes; every other finite-strain model must implement them) |
+| Generic `PlaneStrain` / `PlaneStress` wrappers | `kinematics` and `material_response` (given by default) |
 | Local failure reporting | The material or wrapper must throw a [`LocalAssemblyFailure`](@ref) ([`try_stiffness_matrix`](@ref) then converts this to `converged = false`) |
 
 ### Required functions (linear elastic model)
@@ -209,17 +209,36 @@ For example, the bundled `NeoHooke`, `ArrudaBoyce`, `MooneyRivlin`, and `Ogden` 
 
 ### Optional hooks (for `PlaneStrain` / `PlaneStress` wrappers)
 
-If you want your 3D material to be wrappable by [`PlaneStrain`](@ref) or [`PlaneStress`](@ref), also implement
+Your 3D material is wrappable by [`PlaneStrain`](@ref) or [`PlaneStress`](@ref) as it stands; the wrappers reduce the tangent `material_response` returns.
+A finite-strain material whose 3D tangent is expensive to form can offer a cheaper stress-only hook for them to differentiate by implementing these functions:
 
 ```julia
+tangent_source(::MyMaterial) = compute_PK1_3D
 compute_PK1_3D(mat, F, dt, state) -> P̄
 update_state_from_3D!(state, mat, F, dt)
 ```
 
-The two in-plane wrappers call `compute_PK1_3D` to evaluate the 3D PK1, then embed the 2D gradient, and extract the in-plane parts.
-Material models implement `update_state_from_3D!` to update its internal state via the trial/current variables using the converged 3D deformation gradient.
-(Not to be confused with `update_states!`, which must commit the state after Newton converges.)
+`update_state_from_3D!` writes the trial/current variables at the converged 3D deformation gradient.
+(Not to be confused with `update_states!`, which commits the state after Newton converges.)
 See [Wrappers](wrappers.md) for the math.
+
+### Adding an out-of-plane closure
+
+`PlaneStrain` and `PlaneStress` are type aliases of the [`Reduced`](@ref) mechanism, which pairs a wrapped model with an out-of-plane closure:
+
+```julia
+const PlaneStrain{M} = Reduced{Prescribed,M}                # ε̄₃₃ = 0  /  F̄₃₃ = 1
+const PlaneStress{M} = Reduced{ZeroOutOfPlaneStress,M}      # σ̄₃₃ = 0  /  P̄₃₃ = 0
+```
+
+A further closure, such as generalized plane strain, needs only its own reduction methods.
+State handling, `is_linear` forwarding, and assembler integration are inherited.
+
+```@docs
+Reduced
+FerriteSolidMechanics.Prescribed
+FerriteSolidMechanics.ZeroOutOfPlaneStress
+```
 
 ## The generic element routine
 
@@ -427,24 +446,12 @@ The generic `_compute_stress_qp` fallback extracts `ε` from the element values 
 
 ### [Wrapper hooks (for `PlaneStrain` / `PlaneStress`)](@id wrapper-hooks)
 
-J2 plasticity is small-strain, so it needs **no wrapper code at all**: every `SmallStrain` material is wrappable automatically.
-A generic fallback implements both hooks (`compute_PK1_3D` and `update_state_from_3D!`) by calling `material_response`: given the wrapper's embedded 3D `F̄`, it forms `ε = sym(F̄ - I)`, evaluates the response, and maps the Cauchy stress to PK1.
-The package then runs:
+Neither J2 plasticity nor any other material model need wrapper code: the wrappers embed the strain measure the model declares, call `material_response`, and restrict or condense the tangent it returns.
+Being small-strain, `J2Plasticity` is driven by `ε` with `ε̄₃₃` prescribed (plane strain) or solved from `σ̄₃₃ = 0` (plane stress).
 
-```julia
-# provided generically for any SmallStrain material – you do not write this
-function compute_PK1_3D(mp, F̄, dt, state)
-    ε = symmetric(F̄ - one(F̄))
-    σ, _, _ = material_response(mp, ε, state, dt)
-    return det(F̄) * σ ⋅ inv(F̄)'
-end
-```
-
-Only **finite-strain** models must implement [`compute_PK1_3D`](@ref) and [`update_state_from_3D!`](@ref) themselves as there is no universal `F̄ → stress` conversion for them (see `VEVP_Zhao2021_AD` for a worked example).
-
-Both wrappers differentiate `compute_PK1_3D` with ForwardDiff, so `F̄` carries `ForwardDiff.Dual` entries while the committed history remains `Float64`.
-A model that constructs a state object or scratch cache mixing both types fails with a `MethodError`.
-`J2Plasticity` stays wrappable by using generic number types for its internal state instead of hardcoding `Float64`.
+A finite-strain material can optionally opt into the hook path with [`tangent_source`](@ref)`(::MyMaterial) = compute_PK1_3D`, which the wrappers then differentiate with ForwardDiff (see `VEVP_Zhao2021_AD` for a worked example).
+`F̄` carries `ForwardDiff.Dual` entries there while the committed history remains `Float64`, and a model whose state object or scratch cache mixes both types fails with a `MethodError`.
+Hence, use generic number types for internal state rather than hardcoding `Float64`.
 
 ## Tangent strategies
 

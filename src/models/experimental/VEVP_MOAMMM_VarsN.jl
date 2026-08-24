@@ -113,6 +113,7 @@ end
 # --- 3. API hooks ---
 
 is_linear(::VEVP_MOAMMM_VarsN) = false
+kinematics(::VEVP_MOAMMM_VarsN) = FiniteStrain()
 
 # Internal layout helpers: state buffer is 9 (Fvp) + 9 (Eve) + 1 (gma) + 9 (b) + 9*nbr (AA) + nbr (BB)
 _mustafa_state_size(nbr::Integer) = 28 + 10 * nbr
@@ -393,6 +394,8 @@ function _compute_stress_qp(mp::VEVP_MOAMMM_VarsN, cv, av, qp, ul, state::VEVP_M
 end
 
 # 2D wrapper interface for VEVP_MOAMMM_VarsN
+tangent_source(::VEVP_MOAMMM_VarsN) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEVP_MOAMMM_VarsN, F::Tensor{2,3,T}, dt, state::VEVP_MOAMMM_VarsNState) where T
     σ, _ = solve_local_vevp_moammm(F, dt, mp, state.vars_n)
     return det(F) * σ ⋅ inv(F)'

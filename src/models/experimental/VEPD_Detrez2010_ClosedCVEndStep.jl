@@ -104,6 +104,7 @@ function copy_state!(dest::VEPD_Detrez2010_ClosedCVEndStepState, src::VEPD_Detre
 end
 
 is_linear(::VEPD_Detrez2010_ClosedCVEndStep) = false
+kinematics(::VEPD_Detrez2010_ClosedCVEndStep) = FiniteStrain()
 
 # --- 4. Phase stress helpers ---
 
@@ -223,6 +224,8 @@ function _compute_stress_qp(mp::VEPD_Detrez2010_ClosedCVEndStep, cellvalues, alp
 end
 
 # 2D wrapper interface for VEPD_Detrez2010_ClosedCVEndStep
+tangent_source(::VEPD_Detrez2010_ClosedCVEndStep) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEPD_Detrez2010_ClosedCVEndStep, F::Tensor{2,3,T}, dt, state::VEPD_Detrez2010_ClosedCVEndStepState) where T
     return compute_vepd_PK1(F, dt, mp, state)
 end

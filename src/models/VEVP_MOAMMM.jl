@@ -419,6 +419,8 @@ function material_stress(mp::VEVP_MOAMMM, F::Tensor{2,3}, state::VEVP_MOAMMMStat
 end
 
 # 2D wrapper interface for VEVP_MOAMMM
+tangent_source(::VEVP_MOAMMM) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEVP_MOAMMM, F::Tensor{2,3,T}, dt, state::VEVP_MOAMMMState) where T
     σ, _ = solve_local_vevp_moammm(F, dt, mp, state)
     return det(F) * σ ⋅ inv(F)'

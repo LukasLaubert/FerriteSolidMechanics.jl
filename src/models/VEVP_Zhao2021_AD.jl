@@ -229,6 +229,8 @@ function material_stress(mp::VEVP_Zhao2021_AD, F::Tensor{2,3}, state::VEVP_Zhao2
 end
 
 # 2D wrapper interface for VEVP_Zhao2021_AD
+tangent_source(::VEVP_Zhao2021_AD) = compute_PK1_3D
+
 function compute_PK1_3D(mp::VEVP_Zhao2021_AD, F::Tensor{2,3,T}, dt, state::VEVP_Zhao2021_ADState) where T
     return compute_vevp_zhao_exact_PK1(F, dt, mp, state)
 end

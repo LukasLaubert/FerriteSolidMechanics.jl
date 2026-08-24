@@ -50,12 +50,12 @@ end
     update!(ch, 1.0)
     apply!(u, ch)
     stiffness_matrix(fem, u; dt=1.0)
-    @test fem.states[1][1].F33_current != state0.F33_current
+    @test fem.states[1][1].out33_current != state0.out33_current
     revert_state!(fem.states[1][1])
-    @test fem.states[1][1].F33_current ≈ state0.F33_current
+    @test fem.states[1][1].out33_current ≈ state0.out33_current
     stiffness_matrix(fem, u; dt=1.0)
     update_states!(fem)
-    @test fem.states[1][1].F33_previous ≈ fem.states[1][1].F33_current
+    @test fem.states[1][1].out33_previous ≈ fem.states[1][1].out33_current
 
     mixed_grid = Grid(
         Ferrite.AbstractCell[
