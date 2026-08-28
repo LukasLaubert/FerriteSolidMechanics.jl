@@ -285,7 +285,7 @@ end
     strains = (SymmetricTensor{2,2}((1.0e-4, 0.3e-4, -0.6e-4)),
                SymmetricTensor{2,2}((5.0e-3, 1.2e-3, -2.0e-3)))
 
-    @testset "plane-strain, small-strain" begin
+    @testset "plane strain, small-strain" begin
         for mp in (hooke, j2_elastic, j2_plastic), ε2D in strains
             ε3D = FerriteSolidMechanics.embed_eps_2D_to_3D(ε2D)
             @test ε3D[3, 3] == 0.0 && ε3D[1, 3] == 0.0 && ε3D[2, 3] == 0.0
@@ -303,7 +303,7 @@ end
         end
     end
 
-    @testset "plane-stress, small-strain" begin
+    @testset "plane stress, small-strain" begin
         # σ₃₃ itself is the property under test and the 2D return drops it, so this reads
         # the 3D response the closure converged on
         resolve(mp, ε2D) = FerriteSolidMechanics._resolve_eps_3D(

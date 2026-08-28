@@ -1,7 +1,7 @@
 name = "FerriteSolidMechanics"
 uuid = "1a89b914-1d6e-4cc5-bd84-8dafe889980d"
 authors = ["Lukas Laubert <Lukas.Laubert@fau.de>"]
-version = "0.1.0"
+version = "0.2.0"
 
 [deps]
 Ferrite = "c061ca5d-56c9-439f-9c0e-210fe06d3992"

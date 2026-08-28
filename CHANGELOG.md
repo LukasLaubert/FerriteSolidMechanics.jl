@@ -6,10 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-08-28
+
 ### Changed
 
 - **Breaking.** `PlaneStrain` and `PlaneStress` now follow the strain measure of the model they wrap instead of hard-coding `FiniteStrain` kinematics and `is_linear == false`. A wrapped `SmallStrain` model is driven by `ε`, as it would be in a 3D analysis of the same model, and stays geometrically linear; results differ from the previous total Lagrangian path at order `‖∇u‖`. Affects `Hooke`, `J2Plasticity` and `FromMaterialModelsBase(...; kinematics=SmallStrain())`.
-- **Breaking.** Materials are reduced through [`material_response`](@ref) by default instead of by differentiating `compute_PK1_3D`. An external model with a hand-written `compute_PK1_3D` hook keeps it by declaring `tangent_source(::MyModel) = compute_PK1_3D`; bundled models are unaffected.
+- **Breaking.** Finite-strain material models are reduced through [`material_response`](@ref) by default instead of by differentiating `compute_PK1_3D`. An external model with a hand-written `compute_PK1_3D` hook keeps it by declaring `tangent_source(::MyModel) = compute_PK1_3D`; bundled models are unaffected.
 - **Breaking.** A model wrapped by `PlaneStrain`/`PlaneStress` must declare `kinematics`, which selects the reduction path.
 - **Breaking.** The `PlaneStressStateWrapper` fields `F33_current`/`F33_previous` are renamed to `out33_current`/`out33_previous`.
 - Linear `PlaneStrain`/`PlaneStress` materials are preassembled once instead of being re-evaluated per Newton iteration. `PlaneStrain(Hooke(E, ν))` now reproduces `Hooke2D(E, ν)` exactly, and `PlaneStress(Hooke(E, ν))` reproduces `Hooke2D(E, ν; plane_stress=true)` to rounding.
@@ -21,12 +23,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `Reduced(closure, model)` is the single dimension reduction mechanism behind `PlaneStrain{M}` and `PlaneStress{M}`, which remain ordinary types for dispatch.
 - `compute_PK1_3D` and `update_state_from_3D!` are optional for every material model: a finite-strain model implementing `kinematics` and `material_response` is wrappable as it stands, including via `FromMaterialModelsBase(...; kinematics=FiniteStrain())`.
 - `tangent_source(material)` selects whether a finite-strain reduction takes stress and tangent from `material_response` (default) or `compute_PK1_3D` to differentiate a hand-written hook instead.
-- `PlaneStress` of a `SmallStrain` model solves `σ̄₃₃ = 0` without automatic differentiation, warm-starting from the previously converged value.
+- `PlaneStress` of a `SmallStrain` model solves `σ̄₃₃ = 0` without automatic differentiation, starting from `ε̄₃₃ = 0` and recording the converged value for `compute_stresses` to warm-start from.
 - Wrapping an already-reduced material raises an `ArgumentError` at construction.
 
 ### Fixed
 
-- Documentation, wrappers guide: the extension points `compute_PK1_3D` and `update_state_from_3D!` are required of finite-strain models only; the `AbstractHyperelastic` fallback derives the stress from the strain energy `Ψ`, not from `material_response`.
+- Documentation, wrappers guide: the extension points `compute_PK1_3D` and `update_state_from_3D!` are optional hooks for all models (used only when `tangent_source == compute_PK1_3D`; `SmallStrain` path never uses them) – default reduction is via `material_response`.
 - Documentation, Ogden page: removed the nonexisting `tangent` keyword.
 
 ## [0.1.0] - 2026-08-09
@@ -42,5 +44,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `LoadHandler` with the load types `BodyForce`, `Traction`, `Pressure` and `NodalForce`. `external_forces!` assembles the external force vector for a given load factor or time.
 - `FromMaterialModelsBase`, which runs a material written for MaterialModelsBase.jl or MechanicalMaterialModels.jl through the same assembly path as a bundled model. Provided by the MaterialModelsBase package extension.
 
-[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/releases/tag/v0.1.0

@@ -8,7 +8,7 @@ makedocs(;
     checkdocs=:exports,
     format=Documenter.HTML(;
         prettyurls=get(ENV, "CI", "false") == "true",
-        canonical="https://LukasLaubert.github.io/FerriteSolidMechanics.jl",
+        canonical="https://LukasLaubert.github.io/FerriteSolidMechanics.jl/",
         edit_link="main",
         repolink="https://github.com/LukasLaubert/FerriteSolidMechanics.jl",
         collapselevel=1,

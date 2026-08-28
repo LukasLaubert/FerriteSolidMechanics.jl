@@ -29,7 +29,7 @@ The `dt` column indicates whether the material is rate-dependent and actively us
 | `NeoHooke` | [Neo–Hookean](@ref "Neo–Hookean") | Compressible finite-strain hyperelasticity | No | `PlaneStrain` / `PlaneStress` |
 | `ArrudaBoyce` | [Arruda–Boyce](@ref "Arruda–Boyce") | Limited-chain finite-strain hyperelasticity | No | `PlaneStrain` / `PlaneStress` |
 | `MooneyRivlin` | [Mooney–Rivlin](@ref "Mooney–Rivlin") | Two-invariant finite-strain hyperelasticity | No | `PlaneStrain` / `PlaneStress` |
-| `Ogden` | [Ogden](@ref "Ogden") | Principal stretch finite-strain hyperelasticity with arbitrary term count | No | Specialized `PlaneStrain` / `PlaneStress` |
+| `Ogden` | [Ogden](@ref "Ogden") | Principal stretch finite-strain hyperelasticity with arbitrary term count | No | `PlaneStrain` / `PlaneStress` |
 | `J2Plasticity` | [J2 Plasticity](@ref "J2 Plasticity") | Small-strain von Mises plasticity | No | `PlaneStrain` / `PlaneStress` |
 | `VEPD_Detrez2010` | [VEPD Detrez 2010](@ref "VEPD Detrez 2010") | Finite-strain viscoelastic-plastic-damage response | Yes | `PlaneStrain` / `PlaneStress` |
 | `VEVP_Zhao2021_AD` | [VEVP Zhao 2021](@ref "VEVP Zhao 2021") | Finite-strain viscoelastic-viscoplastic glassy-polymer response | Yes | `PlaneStrain` / `PlaneStress` |

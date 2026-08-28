@@ -1,7 +1,7 @@
 {
   "upload_type": "software",
   "title": "FerriteSolidMechanics.jl",
-  "description": "A solid mechanics assembly framework and material model library for Ferrite.jl. A generic material assembler handles DOFs, sparse assembly, threading, MPI reduction and trial/commit state updating, so a constitutive model is written only at the quadrature point (UMAT-like) level. The bundled models range from linear elasticity to finite-strain hyperelastic and viscoelastic-viscoplastic laws.\nSource code: LukasLaubert/FerriteSolidMechanics.jl\nDocumentation: https://lukaslaubert.github.io/FerriteSolidMechanics.jl/stable/",
+  "description": "A solid mechanics assembly framework and material model library for Ferrite.jl. A generic material assembler handles DOFs, sparse assembly, threading, MPI reduction and trial/commit state updating, so a constitutive model is written only at the quadrature point (UMAT-like) level. The bundled models range from linear elasticity to finite-strain hyperelastic and viscoelastic-viscoplastic laws.<br>Source code: <a href=\"https://github.com/LukasLaubert/FerriteSolidMechanics.jl\">https://github.com/LukasLaubert/FerriteSolidMechanics.jl</a><br>Documentation: <a href=\"https://lukaslaubert.github.io/FerriteSolidMechanics.jl/stable/\">https://lukaslaubert.github.io/FerriteSolidMechanics.jl/stable/</a>",
   "license": "MIT",
   "access_right": "open",
   "creators": [
