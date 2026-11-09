@@ -23,9 +23,12 @@ stiffness_matrix
 try_stiffness_matrix
 compute_forces
 compute_stresses
+compute_qp_stress
 update_states!
 revert_states!
 ```
+
+Drivers that loop over cells themselves (e.g. parameter fitting) can evaluate the same per-point path through [`compute_qp_stress`](@ref) instead of the whole-field [`compute_stresses`](@ref).
 
 Because the direct sparse solve (`K \ r`) lives in the driver's Newton loop rather than in this package, you manage its performance yourself.
 As general guidance, three helpers provide settings measured on the [NHR@FAU Fritz cluster](https://doc.nhr.fau.de/clusters/fritz/):

@@ -13,7 +13,7 @@ authors:
     email: Lukas.Laubert@fau.de
     affiliation: "Friedrich-Alexander-Universität Erlangen-Nürnberg"
     orcid: "https://orcid.org/0009-0009-4524-2621"
-version: "0.2.0"
+version: "0.2.1"
 license: MIT
 repository-code: "https://github.com/LukasLaubert/FerriteSolidMechanics.jl"
 url: "https://github.com/LukasLaubert/FerriteSolidMechanics.jl"
@@ -27,4 +27,4 @@ keywords:
   - hyperelasticity
   - viscoelasticity
   - viscoplasticity
-date-released: 2026-08-28
+date-released: 2026-11-09

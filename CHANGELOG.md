@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-11-09
+
+### Added
+
+- `compute_qp_stress(mat, cv, qp, u_local, state; dt=0.0, alphavalues=nothing)` evaluates the single quadrature point stress path of `compute_stresses` without an assembler.
+
 ## [0.2.0] - 2026-08-28
 
 ### Changed
@@ -44,6 +50,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `LoadHandler` with the load types `BodyForce`, `Traction`, `Pressure` and `NodalForce`. `external_forces!` assembles the external force vector for a given load factor or time.
 - `FromMaterialModelsBase`, which runs a material written for MaterialModelsBase.jl or MechanicalMaterialModels.jl through the same assembly path as a bundled model. Provided by the MaterialModelsBase package extension.
 
-[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/releases/tag/v0.1.0

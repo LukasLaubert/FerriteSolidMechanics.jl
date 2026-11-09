@@ -243,6 +243,19 @@ function _generic_stress_qp(::FiniteStrain, mp, cv, av, qp, u_local, state, dt)
     return material_stress(mp, F, state, dt, allocate_material_cache(mp))
 end
 
+"""
+    compute_qp_stress(mat, cellvalues, qp, u_local, state; dt=0.0, alphavalues=nothing)
+
+Cauchy stress at quadrature point `qp` for the cell displacement `u_local`.
+
+Single-point form of [`compute_stresses`](@ref): the strain measure comes from `cellvalues` at `qp`, the material evaluates `state` as-is without advancing history or committing state, and the result is scaled by `alpha_value(alphavalues, qp)` (`1.0` for the default `nothing`).
+
+`cellvalues` must be reinitialized to the owning cell and `u_local` must hold that cell's degrees of freedom. `dt` is forwarded to the material routine for API consistency; leave the default for postprocessing.
+"""
+function compute_qp_stress(mat::AbstractMaterial, cellvalues, qp::Int, u_local, state; dt=0.0, alphavalues=nothing)
+    return alpha_value(alphavalues, qp) * _compute_stress_qp(mat, cellvalues, alphavalues, qp, u_local, state, dt)
+end
+
 ###################################################################
 # Generic PlaneStrain/PlaneStress hooks (fallback via kinematics) #
 ###################################################################
