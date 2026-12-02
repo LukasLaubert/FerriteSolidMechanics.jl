@@ -57,7 +57,7 @@ end
 # Tangent integration is selected by tangent_symmetry(mp): MajorSymmetric fills the
 # lower triangle and mirrors it, Unsymmetric integrates every entry. The residual
 # never touches D, so it shares one method.
-@inline function assemble_small_strain_tangent!(::MajorSymmetric, ke::AbstractMatrix, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+@inline function _assemble_small_strain_qp!(::MajorSymmetric, ke::AbstractMatrix, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
     @inbounds for i in 1:n_basefuncs
         delta_epsilon = shape_symmetric_gradient(cellvalues, qp, i)
         re[i] += (delta_epsilon ⊡ sigma) * alpha_dOmega
@@ -66,11 +66,10 @@ end
             ke[i, j] += (delta_epsilon_D ⊡ shape_symmetric_gradient(cellvalues, qp, j)) * alpha_dOmega
         end
     end
-    _mirror_lower_triangle!(ke, n_basefuncs)
     return nothing
 end
 
-@inline function assemble_small_strain_tangent!(::Unsymmetric, ke::AbstractMatrix, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+@inline function _assemble_small_strain_qp!(::Unsymmetric, ke::AbstractMatrix, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
     @inbounds for i in 1:n_basefuncs
         delta_epsilon = shape_symmetric_gradient(cellvalues, qp, i)
         re[i] += (delta_epsilon ⊡ sigma) * alpha_dOmega
@@ -82,7 +81,7 @@ end
     return nothing
 end
 
-@inline function assemble_small_strain_tangent!(::AbstractTangentSymmetry, ::Nothing, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+@inline function _assemble_small_strain_qp!(::AbstractTangentSymmetry, ::Nothing, re::AbstractVector, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
     @inbounds for i in 1:n_basefuncs
         delta_epsilon = shape_symmetric_gradient(cellvalues, qp, i)
         re[i] += (delta_epsilon ⊡ sigma) * alpha_dOmega
@@ -90,18 +89,17 @@ end
     return nothing
 end
 
-@inline function assemble_small_strain_tangent!(::MajorSymmetric, ke::AbstractMatrix, ::Nothing, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+@inline function _assemble_small_strain_qp!(::MajorSymmetric, ke::AbstractMatrix, ::Nothing, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
     @inbounds for i in 1:n_basefuncs
         delta_epsilon_D = shape_symmetric_gradient(cellvalues, qp, i) ⊡ D
         for j in 1:i
             ke[i, j] += (delta_epsilon_D ⊡ shape_symmetric_gradient(cellvalues, qp, j)) * alpha_dOmega
         end
     end
-    _mirror_lower_triangle!(ke, n_basefuncs)
     return nothing
 end
 
-@inline function assemble_small_strain_tangent!(::Unsymmetric, ke::AbstractMatrix, ::Nothing, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+@inline function _assemble_small_strain_qp!(::Unsymmetric, ke::AbstractMatrix, ::Nothing, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
     @inbounds for i in 1:n_basefuncs
         delta_epsilon_D = shape_symmetric_gradient(cellvalues, qp, i) ⊡ D
         for j in 1:n_basefuncs
@@ -109,6 +107,16 @@ end
         end
     end
     return nothing
+end
+
+@inline function assemble_small_strain_tangent!(sym::MajorSymmetric, ke::AbstractMatrix, re, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+    _assemble_small_strain_qp!(sym, ke, re, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs)
+    _mirror_lower_triangle!(ke, n_basefuncs)
+    return nothing
+end
+
+@inline function assemble_small_strain_tangent!(sym::AbstractTangentSymmetry, ke, re, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs::Int)
+    return _assemble_small_strain_qp!(sym, ke, re, sigma, D, cellvalues, qp, alpha_dOmega, n_basefuncs)
 end
 
 @inline function _mirror_lower_triangle!(ke, n_basefuncs::Int)
@@ -144,8 +152,7 @@ function material_response(mp::AbstractHyperelastic, F::Tensor{2,3}, state, dt, 
     return P, dP_dF, state
 end
 
-function _compute_stress_qp(mp::AbstractHyperelastic, cellvalues, alphavalues, qp, u_local, state::NoState=NoState(), dt=0.0)
-    F = deformation_gradient(cellvalues, qp, u_local)
+function material_stress(mp::AbstractHyperelastic, F::Tensor{2,3}, state, dt, cache=nothing)
     C = tdot(F)
     S = _second_piola(C, mp)
     return (F ⋅ S ⋅ F') / det(F)
@@ -186,9 +193,10 @@ function _assemble_element!(ke, re, states, mp::AbstractMaterial, cellvalues, al
     return _generic_element!(kinematics(mp), ke, re, states, _state_witness(states), mp, cellvalues, alphavalues, u, dt)
 end
 
-function _generic_element!(::SmallStrain, ke, re, states, witness::W, mp, cv, av, u, dt) where {W}
+const _GENERIC_ASSEMBLE_ELEMENT_METHOD = which(_assemble_element!, Tuple{Any,Any,Any,AbstractMaterial,Any,Any,Any,Any})
+
+function _generic_element!(::SmallStrain, ke, re, states, witness::W, mp, cv, av, u, dt, cache=allocate_material_cache(mp)) where {W}
     n_basefuncs = getnbasefunctions(cv)
-    cache = allocate_material_cache(mp)
     sym = tangent_symmetry(mp)
     for qp in 1:getnquadpoints(cv)
         α_dΩ = alpha_value(av, qp) * getdetJdV(cv, qp)
@@ -196,13 +204,13 @@ function _generic_element!(::SmallStrain, ke, re, states, witness::W, mp, cv, av
         ε = (u === nothing) ? zero(shape_symmetric_gradient(cv, qp, 1)) : function_symmetric_gradient(cv, qp, u)
         σ, D, new = material_response(mp, ε, state, dt, cache)
         _store_trial!(states, state, new, qp)
-        assemble_small_strain_tangent!(sym, ke, re, σ, D, cv, qp, α_dΩ, n_basefuncs)
+        _assemble_small_strain_qp!(sym, ke, re, σ, D, cv, qp, α_dΩ, n_basefuncs)
     end
+    sym isa MajorSymmetric && ke !== nothing && _mirror_lower_triangle!(ke, n_basefuncs)
     return nothing
 end
 
-function _generic_element!(::FiniteStrain, ke, re, states, witness::W, mp, cv, av, u, dt) where {W}
-    cache = allocate_material_cache(mp)
+function _generic_element!(::FiniteStrain, ke, re, states, witness::W, mp, cv, av, u, dt, cache=allocate_material_cache(mp)) where {W}
     for qp in 1:getnquadpoints(cv)
         α_dΩ = alpha_value(av, qp) * getdetJdV(cv, qp)
         state = _qp_state(states, qp, W)
@@ -214,15 +222,24 @@ function _generic_element!(::FiniteStrain, ke, re, states, witness::W, mp, cv, a
     return nothing
 end
 
-# Default material_stress: derive the output stress from material_response
-# evaluated at the QP state as-is and discard the tangent/trial. Correct for
-# any material, but it also computes the tangent – history models with
-# expensive tangents can/should override material_stress with a stress-only path.
+# Default material_stress copies mutable states so material_response cannot mutate trial state.
+# Models with expensive tangents or in-place trial writes should override material_stress.
+@inline _nonmutating_state(state) = ismutable(state) ? deepcopy(state) : state
+
 material_stress(mp::AbstractMaterial, strain, state, dt, cache=nothing) =
     _material_stress(kinematics(mp), mp, strain, state, dt, cache)
-_material_stress(::SmallStrain, mp, ε, state, dt, cache) = material_response(mp, ε, state, dt, cache)[1]
-function _material_stress(::FiniteStrain, mp, F, state, dt, cache)
-    P = material_response(mp, F, state, dt, cache)[1]
+_material_stress(::SmallStrain, mp, ε, state, dt, cache) =
+    material_response(mp, ε, _nonmutating_state(state), dt, cache)[1]
+_material_stress(::FiniteStrain, mp, F, state, dt, cache) =
+    _material_stress_finite_strain(tangent_source(mp), mp, F, state, dt, cache)
+
+function _material_stress_finite_strain(::typeof(material_response), mp, F, state, dt, cache)
+    P = material_response(mp, F, _nonmutating_state(state), dt, cache)[1]
+    return (P ⋅ F') / det(F)
+end
+
+function _material_stress_finite_strain(::typeof(compute_PK1_3D), mp, F, state, dt, cache)
+    P = Tensor{2,3}(compute_PK1_3D(mp, F, dt, _nonmutating_state(state)))
     return (P ⋅ F') / det(F)
 end
 
@@ -233,14 +250,24 @@ function _compute_stress_qp(mp::AbstractMaterial, cellvalues, alphavalues, qp, u
     return _generic_stress_qp(kinematics(mp), mp, cellvalues, alphavalues, qp, u_local, state, dt)
 end
 
-function _generic_stress_qp(::SmallStrain, mp, cv, av, qp, u_local, state, dt)
+const _GENERIC_COMPUTE_STRESS_QP_METHOD = which(_compute_stress_qp, Tuple{AbstractMaterial,Any,Any,Any,Any,Any,Any})
+
+function _generic_stress_qp(::SmallStrain, mp, cv, av, qp, u_local, state, dt, cache=allocate_material_cache(mp))
     ε = function_symmetric_gradient(cv, qp, u_local)
-    return material_stress(mp, ε, state, dt, allocate_material_cache(mp))
+    return material_stress(mp, ε, state, dt, cache)
 end
 
-function _generic_stress_qp(::FiniteStrain, mp, cv, av, qp, u_local, state, dt)
+function _generic_stress_qp(::FiniteStrain, mp, cv, av, qp, u_local, state, dt, cache=allocate_material_cache(mp))
     F = deformation_gradient(cv, qp, u_local)
-    return material_stress(mp, F, state, dt, allocate_material_cache(mp))
+    return material_stress(mp, F, state, dt, cache)
+end
+
+@inline function _assemble_dispatch_is_generic(mat::AbstractMaterial, cv, av)
+    return which(_assemble_element!, Tuple{Matrix{Float64},Vector{Float64},Vector{AbstractMaterialState},typeof(mat),typeof(cv),typeof(av),Vector{Float64},Float64}) === _GENERIC_ASSEMBLE_ELEMENT_METHOD
+end
+
+@inline function _stress_dispatch_is_generic(mat::AbstractMaterial, cv, av, sample_state)
+    return which(_compute_stress_qp, Tuple{typeof(mat),typeof(cv),typeof(av),Int,Vector{Float64},typeof(sample_state),Float64}) === _GENERIC_COMPUTE_STRESS_QP_METHOD
 end
 
 """
@@ -253,7 +280,7 @@ Single-point form of [`compute_stresses`](@ref): the strain measure comes from `
 `cellvalues` must be reinitialized to the owning cell and `u_local` must hold that cell's degrees of freedom. `dt` is forwarded to the material routine for API consistency; leave the default for postprocessing.
 """
 function compute_qp_stress(mat::AbstractMaterial, cellvalues, qp::Int, u_local, state; dt=0.0, alphavalues=nothing)
-    return alpha_value(alphavalues, qp) * _compute_stress_qp(mat, cellvalues, alphavalues, qp, u_local, state, dt)
+    return alpha_value(alphavalues, qp) * _compute_stress_qp(mat, cellvalues, alphavalues, qp, u_local, state, Float64(dt))
 end
 
 ###################################################################

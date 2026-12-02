@@ -47,8 +47,8 @@ struct NoState <: AbstractMaterialState end
 """
     is_linear(material)
 
-Return `true` when `material` has a displacement-independent tangent stiffness.
-`GenericMaterialAssembler` preassembles linear materials once.
+Return `true` when `material` has a displacement-independent tangent stiffness and zero prestress (`σ(ε = 0) = 0`).
+`GenericMaterialAssembler` preassembles linear materials once and computes their residual as `K_linear * u`.
 """
 is_linear(::AbstractMaterial) = false
 
@@ -80,46 +80,118 @@ A caller that owns the state container is responsible for storing that returned 
 """
 revert_state!(::AbstractMaterialState) = nothing
 
+@inline function _is_mutable_array(x::AbstractArray)
+    ismutable(x) && return true
+    p = parent(x)
+    p === x && return false
+    return _is_mutable_array(p)
+end
+
 """
     copy_state!(dest, src)
 
 Copy fields from `src` to `dest` recursively, using reflection.
-`copy_state!` copies arrays in place where possible and returns immutable values, so a caller that owns the storage can replace the destination value.
+`copy_state!` copies mutable arrays and dicts in place where possible and returns immutable values, so a caller that owns the storage can replace the destination value.
 This is the generic history-state fallback for arbitrary structs.
 """
+copy_state!(dest, src) = isbitstype(typeof(src)) ? src : deepcopy(src)
+
 @generated function copy_state!(dest::T, src::T) where {T}
-    if !ismutabletype(T)
+    if isbitstype(T)
         return :(return src)
     end
-    exprs = []
+    if !ismutabletype(T)
+        return :(return deepcopy(src))
+    end
+    exprs = Expr[]
     for field in fieldnames(T)
         ft = fieldtype(T, field)
+        qfield = QuoteNode(field)
         if isbitstype(ft)
-            push!(exprs, :(dest.$field = src.$field))
+            if isconst(T, field)
+                msg_overwrite = "copy_state!: cannot overwrite const field $field of type $T"
+                push!(exprs, :(isequal(dest.$field, src.$field) || throw(ArgumentError($msg_overwrite))))
+            else
+                push!(exprs, :(dest.$field = src.$field))
+            end
+        elseif isconst(T, field)
+            msg_overwrite = "copy_state!: cannot overwrite const field $field of type $T"
+            msg_undef = "copy_state!: cannot assign undefined const field $field of type $T"
+            msg_clear = "copy_state!: cannot clear const field $field of type $T"
+            push!(exprs, quote
+                if isdefined(src, $qfield)
+                    isdefined(dest, $qfield) || throw(ArgumentError($msg_undef))
+                    d = dest.$field
+                    s = src.$field
+                    copied = copy_state!(d, s)
+                    if copied !== d && !isequal(copied, d)
+                        throw(ArgumentError($msg_overwrite))
+                    end
+                elseif isdefined(dest, $qfield)
+                    throw(ArgumentError($msg_clear))
+                end
+            end)
         else
             push!(exprs, quote
-                copied = copy_state!(dest.$field, src.$field)
-                if copied !== nothing && copied isa $ft
-                    dest.$field = copied
+                if isdefined(src, $qfield)
+                    s = src.$field
+                    if isdefined(dest, $qfield)
+                        d = dest.$field
+                        copied = copy_state!(d, s)
+                        if copied !== d && (copied !== nothing || s === nothing) && copied isa $ft
+                            dest.$field = copied
+                        end
+                    else
+                        dest.$field = isbitstype(typeof(s)) ? s : deepcopy(s)
+                    end
                 end
             end)
         end
     end
     return quote
+        dest === src && return dest
         $(exprs...)
         return dest
     end
 end
 
+function copy_state!(dest::Tuple, src::Tuple)
+    length(dest) == length(src) && return map(copy_state!, dest, src)
+    return deepcopy(src)
+end
+
+function copy_state!(dest::AbstractDict, src::AbstractDict)
+    dest === src && return dest
+    empty!(dest)
+    for (k, v) in src
+        ck = isbitstype(typeof(k)) ? k : deepcopy(k)
+        cv = isbitstype(typeof(v)) ? v : deepcopy(v)
+        dest[ck] = cv
+    end
+    return dest
+end
+
 function copy_state!(dest::AbstractArray, src::AbstractArray)
+    if !_is_mutable_array(dest)
+        return isbitstype(typeof(src)) ? src : deepcopy(src)
+    end
+    dest === src && return dest
     size(dest) == size(src) || throw(DimensionMismatch("copy_state! requires equal sizes, got dest $(size(dest)) and src $(size(src))"))
-    for i in eachindex(src)
-        if isbitstype(eltype(src))
-            dest[i] = src[i]
-        else
-            copied = copy_state!(dest[i], src[i])
-            if copied !== nothing && copied isa eltype(dest)
-                dest[i] = copied
+    if isbitstype(eltype(dest)) && isbitstype(eltype(src))
+        copyto!(dest, src)
+        return dest
+    end
+    for i in eachindex(dest, src)
+        if isassigned(src, i)
+            s = src[i]
+            if isassigned(dest, i)
+                d = dest[i]
+                copied = copy_state!(d, s)
+                if copied !== d && (copied !== nothing || s === nothing) && copied isa eltype(dest)
+                    dest[i] = copied
+                end
+            else
+                dest[i] = isbitstype(typeof(s)) ? s : deepcopy(s)
             end
         end
     end
@@ -244,7 +316,7 @@ The generic element routine accepts three forms of `new_state`:
 
 1. the passed `state` itself, for a stateless material or a material that wrote its trial fields in place
 2. a snapshot of internal variables that is not an `AbstractMaterialState`, stored via [`set_trial!`](@ref)`(state, new_state)`
-3. a new `AbstractMaterialState`, which replaces the quadrature point state slot and must have the same concrete type as the state it replaces
+3. a new `AbstractMaterialState`, which replaces the quadrature point state slot and must have the same concrete type as the state it replaces; an immutable replacement state must still store both trial and committed values so [`revert_state!`](@ref) can roll back after a rejected step
 
 The generic element routine pins one state type per cell, taken from the first quadrature point.
 
@@ -296,7 +368,7 @@ The generic element routine does not call `set_trial!` when `material_response` 
 
 Allocate a reusable scratch object that is passed as the `cache` argument of [`material_response`](@ref).
 The default method returns `nothing`.
-Element assembly calls `allocate_material_cache` once per element, and the generic stress fallback calls it once per quadrature point.
+`GenericMaterialAssembler` allocates one cache per `(workspace, material)` during construction and reuses it across elements and quadrature points; standalone element or quadrature-point helpers allocate per call unless a cache is passed explicitly.
 
 Override it to reuse buffers across the quadrature points of an element, such as workspace arrays for a local Newton solve.
 A material whose cache is expensive to build should also override [`material_stress`](@ref).
@@ -320,7 +392,7 @@ Derived defaults, each overridable with an analytic expression:
 
 - `constitutive_driver(C, mp)` – `S = 2∂Ψ/∂C` and `∂S/∂C = 2∂²Ψ/∂C²` via `Tensors.hessian`
 - `_second_piola(C, mp)` – `S = 2∂Ψ/∂C` via `Tensors.gradient`
-- [`material_response`](@ref), [`kinematics`](@ref) (= `FiniteStrain()`), [`_compute_stress_qp`](@ref), [`compute_PK1_3D`](@ref) and [`update_state_from_3D!`](@ref), so `PlaneStrain` and `PlaneStress` wrapping works without additional methods
+- [`material_response`](@ref), [`kinematics`](@ref) (= `FiniteStrain()`), [`material_stress`](@ref), [`compute_PK1_3D`](@ref) and [`update_state_from_3D!`](@ref), so `PlaneStrain` and `PlaneStress` wrapping works without additional methods
 """
 abstract type AbstractHyperelastic <: AbstractMaterial end
 
@@ -401,6 +473,7 @@ Return the 3D first Piola-Kirchhoff stress for the dimensionality wrappers.
 
 > **Extension point.** A cross-package hook, optional for every material.
 > The wrappers reach it only when the material declares [`tangent_source`](@ref)` = compute_PK1_3D`, and differentiate it for the reduced tangent.
+> Implementations must be AD-transparent and must not mutate `state`, since `PlaneStrain` and `PlaneStress` differentiate through `F`.
 > An [`AbstractHyperelastic`](@ref) subtype declares it and derives `P` from the strain energy `Ψ`.
 """
 function compute_PK1_3D end
@@ -445,7 +518,7 @@ alpha_value(::Nothing, ::Int) = 1.0
 Build the per-cell alpha-values object that the assembler passes to [`alpha_value`](@ref) at every quadrature point.
 
 The returned object `av` must satisfy `alpha_value(av, qp::Int) -> Real`.
-The assembler calls `create_alpha_values` once per cell during construction and stores the result for reuse in every assembly pass.
+The assembler calls `create_alpha_values` once per `SubDofHandler` plus once per `(workspace, SubDofHandler)` during construction, and calls `Ferrite.reinit!(av, cellid)` per cell during assembly and stress evaluation.
 
 # How to extend
 

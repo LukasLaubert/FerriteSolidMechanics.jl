@@ -225,6 +225,7 @@ LinearAlgebra.BLAS.set_num_threads(recommended_blas_threads(dh))
 ```
 
 It returns `ncores` for 3D grids when running with a single rank per node, and `1` otherwise (detecting ranks per node via MPI).
+On a 3D grid with MPI initialized and `ranks_per_node` omitted, this detection calls `MPI.Comm_split_type` on `MPI.COMM_WORLD`, so every rank must call it together (or pass `ranks_per_node` explicitly when calling on a single rank).
 The table below applies this rule to the three primary cases:
 
 | Case | Returned BLAS threads | Evidence |
@@ -358,8 +359,8 @@ Execute the benchmark script in two distinct launches to evaluate each solver in
 # Replicated path: single rank, BLAS threads enabled -> record t_rep
 mpiexec -n 1 julia --project=. --threads=72 bench.jl
 
-# Distributed path: multiple ranks, single-threaded BLAS -> record t_dist
-OPENBLAS_NUM_THREADS=1 mpiexec -n 18 julia --project=. --threads=4 bench.jl
+# Distributed path: multiple ranks, single-threaded BLAS and OpenMP -> record t_dist
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 mpiexec -n 18 julia --project=. --threads=4 bench.jl
 ```
 
 Calling `BLAS.set_num_threads(recommended_blas_threads(dh))` within the script automatically sets appropriate BLAS thread counts for both execution modes (assuming our cluster benchmarks also hold on your hardware).

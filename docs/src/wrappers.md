@@ -92,8 +92,10 @@ Each iteration therefore requires only one evaluation of `material_response`, wh
 A model using the `compute_PK1_3D` hook instead needs two constitutive evaluations per correction.
 The full 3D tangent is formed once at the converged `F̄₃₃`.
 
-If the local Newton solve does not converge within `maxiter`, or if `∂P̄₃₃/∂F̄₃₃` drops below the threshold `sqrt(eps(Float64)) ≈ 1.5e-8`, the wrapper throws a `PlaneStressConvergenceError` (a [`LocalAssemblyFailure`](@ref) subtype) containing a `reason` symbol (`:small_newton_derivative` or `:local_newton_nonconvergence`).
+If the local Newton solve does not converge within `maxiter`, produces a non-finite residual or step, or if `∂P̄₃₃/∂F̄₃₃` drops below the relative threshold `sqrt(eps(Float64)) * max(‖∂P̄/∂F̄‖, 1)`, the wrapper throws a `PlaneStressConvergenceError` (a [`LocalAssemblyFailure`](@ref) subtype).
+Steps that would drive `F̄₃₃ <= 0` are halved to `0.5 * F̄₃₃`, and a non-positive stretch throws `PlaneStressConvergenceError` so `log(J)` models do not abort with `DomainError`.
 Outer load step controllers can catch this directly or call `try_stiffness_matrix`, which returns a named tuple with `converged = false` and the error object.
+Condensing only `ε̄₃₃` or `F̄₃₃` (with zero out-of-plane shear) enforces zero out-of-plane shear stress only for materials symmetric about the `x₁–x₂` plane, such as isotropic or aligned orthotropic models.
 
 At the converged `F̄₃₃` the wrapper extracts the in-plane PK1 stress and determines the consistent 2D tangent from the full 3D tangent `∂P̄/∂F̄` by static condensation (Schur complement):
 
@@ -115,7 +117,8 @@ Note that if the out-of-plane stiffness component in this full 3D tangent drops 
 ## State handling
 
 `PlaneStress` requires an extended state representation: a `PlaneStressStateWrapper` holds the wrapped 3D state alongside the current and previous out-of-plane component, `F̄₃₃` for a finite-strain model and `ε̄₃₃` for a small-strain one.
-The finite-strain solve warm-starts from the previous value; the small-strain solve starts from `ε̄₃₃ = 0` and only records the converged value, which `compute_stresses` then warm-starts from.
+The finite-strain solve warm-starts from the previous value; the small-strain solve starts from `ε̄₃₃ = 0` and records the converged value.
+During postprocessing, `compute_stresses` and `compute_qp_stress` evaluate `material_stress` on the stored inner state and solve `σ̄₃₃ = 0` (warm-started from `out33_current`) for both small-strain and finite-strain models without mutating trial state.
 The 3D state is written only after the local Newton loop converges, and `revert_state!` rolls back both it and the out-of-plane component when a load step is rejected.
 
 For `PlaneStrain`, `create_state` returns the wrapped model's own state and `material_response` returns the trial state, as for any unwrapped model.

@@ -15,6 +15,8 @@ end
 function Base.showerror(io::IO, err::TimeStepControllerExhausted)
     if err.reason === :dt_min
         print(io, "adaptive time step controller exhausted: rejected step would reduce dt from $(err.dt) to $(err.next_dt) below dt_min=$(err.dt_min)")
+    elseif err.reason === :dt_underflow
+        print(io, "adaptive time step controller exhausted: rejected step would underflow dt from $(err.dt) to $(err.next_dt)")
     elseif err.reason === :max_rejections
         print(io, "adaptive time step controller exhausted: maximum consecutive rejected time steps exceeded (rejections=$(err.rejections), max_rejections=$(err.max_rejections), dt=$(err.dt))")
     else
@@ -46,11 +48,11 @@ Use one `TimeStepController` per Newton loop.
 The mutating functions assume a single caller and are not safe to call from several tasks at once.
 """
 mutable struct TimeStepController
-    dt_min::Float64
-    dt_max::Float64
-    shrink::Float64
-    grow::Float64
-    max_rejections::Int
+    const dt_min::Float64
+    const dt_max::Float64
+    const shrink::Float64
+    const grow::Float64
+    const max_rejections::Int
     rejections::Int
 end
 
@@ -106,6 +108,8 @@ function accept_step!(controller::TimeStepController, dt::Real)
     next_dt = dt * controller.grow
     if _has_dt_bound(controller.dt_max)
         next_dt = min(next_dt, controller.dt_max)
+    elseif !isfinite(next_dt)
+        next_dt = floatmax(Float64)
     end
     return next_dt
 end
@@ -116,7 +120,7 @@ end
 Return the next trial time step after a rejected step.
 
 `reject_step!` computes `dt * controller.shrink`, checks the lower bound and the rejection budget, then increments the controller's consecutive rejection counter on success.
-It throws when the new step would fall below `controller.dt_min` and that lower bound is enabled.
+It throws when the new step would fall below `controller.dt_min` (when enabled) or underflow to zero.
 It does not clamp rejected steps to `dt_min`.
 `dt_min = NaN` disables the lower-bound check.
 The controller state is left unchanged when `reject_step!` throws.
@@ -124,10 +128,13 @@ The controller state is left unchanged when `reject_step!` throws.
 function reject_step!(controller::TimeStepController, dt::Real)
     dt = _validate_dt(dt)
     next_dt = dt * controller.shrink
-    if _has_dt_bound(controller.dt_min) && next_dt < controller.dt_min
-        throw(TimeStepControllerExhausted(:dt_min, dt, next_dt, controller.dt_min, controller.rejections, controller.max_rejections))
-    end
     next_rejections = controller.rejections + 1
+    if !(next_dt > 0.0)
+        throw(TimeStepControllerExhausted(:dt_underflow, dt, next_dt, controller.dt_min, next_rejections, controller.max_rejections))
+    end
+    if _has_dt_bound(controller.dt_min) && next_dt < controller.dt_min
+        throw(TimeStepControllerExhausted(:dt_min, dt, next_dt, controller.dt_min, next_rejections, controller.max_rejections))
+    end
     if next_rejections > controller.max_rejections
         throw(TimeStepControllerExhausted(:max_rejections, dt, next_dt, controller.dt_min, next_rejections, controller.max_rejections))
     end

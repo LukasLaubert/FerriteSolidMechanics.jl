@@ -27,8 +27,8 @@ The function `create_assembler` returns a `GenericMaterialAssembler` struct, whi
 ### Task-local workspaces
 
 The sparse matrices, per-cell state, stress cache, task-owned workspaces, and per-cell result buffers are created in `create_assembler`.
-The parallel loops hand each spawned task a reference to one of these preallocated workspaces for element-local scratch storage.
-Individual materials can allocate inside their `material_response` (or custom `_assemble_element!`) methods; [`allocate_material_cache`](@ref) provides a per-element scratch object to reuse buffers across quadrature points.
+The parallel loops hand each spawned task a reference to one of these preallocated workspaces for element-local scratch storage (`ue`, `coords`, `CellValues`, `AlphaValues`, and material caches).
+[`allocate_material_cache`](@ref) is called once per `(workspace, material)` during assembler construction and reused across elements and quadrature points.
 This is particularly relevant when using automatic differentiation or temporary tensor objects.
 
 ### Multi-material cellset coverage
@@ -83,7 +83,7 @@ Material-specific kinematics, state updates, wrapper condensation, and local sol
 
 The element assembly orchestrated by `stiffness_matrix` (and internally `_assemble_stiffness_local!`) consists of **two phases** to parallelize the element computations while keeping the global matrix assembly sequential:
 
-1. **Phase 1** (`_stiffness_sdh_batch!`): each task computes (elementwise) `ke` and `re` into a task-local workspace, then copies them into `_cell_ke[idx]` / `_cell_re[idx]`.
+1. **Phase 1** (`_stiffness_sdh_batch!`): each task computes (elementwise) `ke` and `re` directly into `_cell_ke[idx]` and `_cell_re[idx]` using task-local `ue` and `coords` scratch buffers.
 2. **Phase 2**: a single sequential loop scatters every `_cell_ke[idx]`, `_cell_re[idx]` into the global matrix and vector via `assemble!`.
 
 Phase 1 is parallelized across threads using `OhMyThreads.@tasks`, and the element workload is distributed across MPI ranks.

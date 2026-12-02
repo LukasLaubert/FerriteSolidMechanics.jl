@@ -15,12 +15,13 @@
 module FerriteSolidMechanicsMaterialModelsBaseExt
 
 using FerriteSolidMechanics: FerriteSolidMechanics, FromMaterialModelsBase, MMBState,
-    MaterialModelsBaseConvergenceError
+    MaterialModelsBaseConvergenceError, FiniteStrain, kinematics
+using LinearAlgebra: det, ⋅
 import MaterialModelsBase as MMB
 
-function FerriteSolidMechanics.create_state(w::FromMaterialModelsBase)
+function _create_mmb_state(w::FromMaterialModelsBase)
     s0 = MMB.initial_material_state(w.material)
-    return MMBState(s0, s0)
+    return MMBState(ismutable(s0) ? deepcopy(s0) : s0, s0)
 end
 
 FerriteSolidMechanics.allocate_material_cache(w::FromMaterialModelsBase) =
@@ -31,6 +32,18 @@ function FerriteSolidMechanics.material_response(w::FromMaterialModelsBase, stra
     try
         stress, tangent, new_state = MMB.material_response(w.material, strain, state.previous, dt, mmb_cache)
         return stress, tangent, new_state
+    catch err
+        err isa MMB.MaterialConvergenceError && throw(MaterialModelsBaseConvergenceError(err))
+        rethrow()
+    end
+end
+
+function FerriteSolidMechanics.material_stress(w::FromMaterialModelsBase, strain, state::MMBState, dt, cache=nothing)
+    mmb_cache = cache === nothing ? MMB.allocate_material_cache(w.material) : cache
+    s_curr = ismutable(state.current) ? deepcopy(state.current) : state.current
+    try
+        stress, _, _ = MMB.material_response(w.material, strain, s_curr, 0.0, mmb_cache)
+        return kinematics(w) isa FiniteStrain ? (stress ⋅ strain') / det(strain) : stress
     catch err
         err isa MMB.MaterialConvergenceError && throw(MaterialModelsBaseConvergenceError(err))
         rethrow()

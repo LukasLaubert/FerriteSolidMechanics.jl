@@ -451,3 +451,43 @@ end
     nodal = filter(!iszero, f[1:2:end])
     @test length(unique(round.(nodal; digits=12))) > 1
 end
+
+@testset "load handler validation, probing, deduplication, and atomicity" begin
+    grid, dh, _, assembler = plate_setup(; nx=2, ny=2)
+
+    # Normal probe must use a real unit normal even when vertex 1 sits at the origin (0, 0)
+    lh_norm = closed_handler(assembler,
+        Traction("right", (x, t, n) -> (n / norm(n)) * 2.0),
+        Pressure("top", (x, t, n) -> norm(n) > 0.9 ? 1.5 : error("bad probe normal $n")))
+    @test resultant(external_forces!(lh_norm, 0.0), 1, 2) ≈ 2.0
+
+    # Duplicate entries in user collections are deduplicated
+    lh_dup_node = closed_handler(assembler, NodalForce([1, 1, 2], x -> Vec(0.0, -6.0); distribute=true))
+    f_dup = external_forces!(lh_dup_node, 0.0)
+    @test f_dup[2] ≈ -3.0
+    @test f_dup[4] ≈ -3.0
+
+    f_ref_body = copy(external_forces!(closed_handler(assembler, BodyForce([1], x -> Vec(0.0, -4.0))), 0.0))
+    f_dup_body = external_forces!(closed_handler(assembler, BodyForce([1, 1], x -> Vec(0.0, -4.0))), 0.0)
+    @test f_dup_body == f_ref_body
+
+    # close! is atomic: if load 2 fails, load 1 is not committed to lh.prepared
+    lh_atomic = LoadHandler(assembler)
+    add!(lh_atomic, Traction("right", x -> Vec(1.0, 0.0)))
+    add!(lh_atomic, Traction("does_not_exist", x -> Vec(1.0, 0.0)))
+    @test_throws ArgumentError close!(lh_atomic)
+    @test isempty(lh_atomic.prepared)
+    @test_throws ArgumentError external_forces!(lh_atomic, 0.0)
+
+    # thickness validation
+    @test_throws ArgumentError LoadHandler(dh; thickness=0.0)
+    @test_throws ArgumentError LoadHandler(dh; thickness=NaN)
+
+    # DiscontinuousLagrange is rejected for NodalForce
+    dh_dg = DofHandler(grid)
+    add!(dh_dg, :u, DiscontinuousLagrange{RefQuadrilateral,1}()^2)
+    close!(dh_dg)
+    lh_dg = LoadHandler(dh_dg)
+    add!(lh_dg, NodalForce([1], x -> Vec(0.0, -1.0)))
+    @test_throws ArgumentError close!(lh_dg)
+end

@@ -42,6 +42,7 @@ They are checked against the grid once the handler is closed using `close!`.
 Alternatively, a set object is accepted as well, so `Traction("top", f)` and `Traction(getfacetset(grid, "top"), f)` are equivalent.
 
 `LoadHandler(assembler)` reads the `DofHandler`, the `thickness` and the quadrature orders from the assembler, so external and internal forces are integrated consistently.
+It does not apply `assembler.ah` (alpha scaling).
 This matters in 2D, where facet and body integrals scale with `thickness` exactly as `ke` and `re` do.
 The bare `LoadHandler(dh)` form is for drivers that assemble no internal forces and defaults to `thickness = 1.0`.
 
@@ -142,6 +143,7 @@ Adding an `MPI.Allreduce` over `f_ext` would sum those identical copies and appl
 ## Distributing a resultant
 
 `NodalForce(set, f)` applies the force returned by `f` at every node of the set, which is the default `distribute=false`.
+`NodalForce` requires a continuous nodal interpolation (`Lagrange` or `Serendipity`) so that each node maps uniquely to its degrees of freedom.
 With `distribute=true` that force is instead read as the resultant of the whole set and split equally over its nodes, so the sum over the set is the force itself.
 
 Equal splitting matches the finite element load distribution only for first-order shape functions.

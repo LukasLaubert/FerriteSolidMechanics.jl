@@ -53,7 +53,7 @@ function _solve_once(K, residual, comm, workspace_pct, verify_rtol)
         finalize(m)
     end
     MPI.Bcast!(du, 0, comm)
-    verify_rtol > 0 && _check_backward_error(K, du, residual, verify_rtol)
+    verify_rtol > 0 && _check_backward_error(K, du, residual, verify_rtol, comm)
     return du
 end
 
@@ -74,15 +74,25 @@ end
 
 # A direct solve is backward stable, so `K * du` must reproduce `residual`. One matvec,
 # and the only check that does not depend on MUMPS reporting its own failure.
-function _check_backward_error(K, du, residual, rtol)
+# Synchronized across `comm` so borderline residuals near `rtol` cannot diverge across ranks.
+function _check_backward_error(K, du, residual, rtol, comm)
     scale = norm(residual)
-    scale == 0 && return nothing
-    w = similar(du)
-    mul!(w, K, du)
-    w .-= residual
-    rel = norm(w) / scale
-    isfinite(rel) && rel <= rtol ||
-        throw(FerriteSolidMechanics.DistributedSolveError(:verify, 0, rel))
+    rel = if scale == 0
+        0.0
+    else
+        w = similar(du)
+        mul!(w, K, du)
+        w .-= residual
+        norm(w) / scale
+    end
+    local_failed = !(isfinite(rel) && rel <= rtol)
+    nranks = MPI.Comm_size(comm)
+    any_failed = nranks > 1 ? MPI.Allreduce(local_failed, |, comm) : local_failed
+    if any_failed
+        worst_input = isfinite(rel) ? rel : Inf
+        reported_rel = nranks > 1 ? MPI.Allreduce(worst_input, MPI.MAX, comm) : rel
+        throw(FerriteSolidMechanics.DistributedSolveError(:verify, 0, isfinite(rel) ? reported_rel : rel))
+    end
     return nothing
 end
 

@@ -10,6 +10,9 @@ Set it in the driver before solving: `LinearAlgebra.BLAS.set_num_threads(recomme
 `recommended_blas_threads` returns `ncores` for a 3D grid whose rank has the node to itself, and `1` in 2D or when several ranks share a node.
 `ranks_per_node` defaults to the number of ranks on this rank's node, read from MPI.
 Julia starts BLAS at `Sys.CPU_THREADS ÷ 2`, so the returned count is higher in the 3D single-rank case and lower in the other two.
+`ncores` defaults to `Sys.CPU_THREADS`; on hyperthreaded nodes, pass the physical core count instead so BLAS does not oversubscribe physical cores.
+
+> **MPI collective call.** On a 3D grid with MPI initialized and `ranks_per_node === nothing`, this function calls `MPI.Comm_split_type` on `MPI.COMM_WORLD`, which is collective across all ranks. Every rank must call it together, or pass `ranks_per_node` explicitly when calling on a single rank.
 
 BLAS threading pays off in 3D when the rank owns the node: at 108k dofs the solve took 312 s at 1 BLAS thread against 145 s at 36.
 In 2D it measured slower at every thread count.
@@ -20,6 +23,9 @@ Ranks sharing a node each start their own BLAS threads, which cost [`distributed
 """
 function recommended_blas_threads(dh::DofHandler; ncores::Integer=Sys.CPU_THREADS,
                                   ranks_per_node::Union{Integer,Nothing}=nothing)
+    ncores >= 1 || throw(ArgumentError("ncores must be >= 1, got $ncores"))
+    ranks_per_node === nothing || ranks_per_node >= 1 ||
+        throw(ArgumentError("ranks_per_node must be >= 1, got $ranks_per_node"))
     Ferrite.getspatialdim(dh.grid) == 3 || return 1
     rpn = ranks_per_node === nothing ? mpi_ranks_per_node() : Int(ranks_per_node)
     return rpn > 1 ? 1 : Int(ncores)
@@ -54,6 +60,8 @@ Either the expensive material or the longer run reaches that budget on its own, 
 [Memory](@ref) documents the range of grid sizes the fit was validated over, the measured series behind the 2.6×, and the size above which each rank's own copy of `K` rather than the factorization sets the limit.
 """
 function estimated_replicated_memory_gb(ndofs::Integer, dim::Integer)
+    ndofs >= 0 || throw(ArgumentError("ndofs must be non-negative, got $ndofs"))
+    dim in (2, 3) || throw(ArgumentError("dim must be 2 or 3, got $dim"))
     n = float(ndofs)
     return dim == 3 ? 1.60 + 1.0103e-6 * n^1.433 : 1.70 + 3.2597e-6 * n^1.086
 end
@@ -103,11 +111,12 @@ The rules below were measured on the 72-core nodes of [NHR@FAU Fritz](https://do
 
 | Case | Setting |
 |---|---|
-| 3D, MUMPS available, ≳4k dofs | `distributed_solve`, `cores ÷ 4` ranks × 4 threads, BLAS 1 |
+| 3D, MUMPS available, ≳4k dofs | `distributed_solve`, `cld(cores, 4)` ranks × `max(cores ÷ ranks, 1)` threads, BLAS 1 |
 | 3D, no MUMPS | 1 rank × `cores` threads, BLAS `cores` |
-| 2D | `K \\ r`, `cores ÷ 8` ranks × 8 threads, BLAS 1 |
+| 2D | `K \\ r`, `cld(cores, 8)` ranks × `max(cores ÷ ranks, 1)` threads, BLAS 1 |
 
-`recommended_solve_settings` holds the default 2D rank count at `cores ÷ 8` and, with `mumps_available=true` and `memory_per_node_gb` given, returns `distributed_solve` once that many copies would exceed 85% of the node's memory.
+`recommended_solve_settings` holds the default 2D rank count at `cld(cores, 8)` and, with `mumps_available=true` and `memory_per_node_gb` given, returns `distributed_solve` once that many copies would exceed 85% of the node's memory.
+`cores_per_node` defaults to `Sys.CPU_THREADS`; on hyperthreaded nodes, pass the physical core count instead.
 The rank and thread counts come from one mesh per case, so treat them as starting points and better time your own problem before committing to a large run.
 Higher-order elements were not measured; at equal dof count they change the sparsity of `K`, so remeasure the thresholds and the memory behind `fits` before relying on them for another element order.
 [Choosing the linear solver](@ref) states the timings behind these rules, and [Reproducing these on your cluster](@ref reproduce) shows how to check them on your own cluster.
@@ -115,9 +124,14 @@ Higher-order elements were not measured; at equal dof count they change the spar
 function recommended_solve_settings(dh::DofHandler; cores_per_node::Integer=Sys.CPU_THREADS,
                                     memory_per_node_gb::Union{Real,Nothing}=nothing,
                                     mumps_available::Bool=false, assembly_bound::Bool=false)
+    cores_per_node >= 1 || throw(ArgumentError("cores_per_node must be >= 1, got $cores_per_node"))
+    if memory_per_node_gb !== nothing
+        (isfinite(memory_per_node_gb) && memory_per_node_gb > 0) ||
+            throw(ArgumentError("memory_per_node_gb must be positive and finite, got $memory_per_node_gb"))
+    end
     dim = Ferrite.getspatialdim(dh.grid)
     n = ndofs(dh)
-    cores = max(Int(cores_per_node), 1)
+    cores = Int(cores_per_node)
     mem_per_rank = estimated_replicated_memory_gb(n, dim)
 
     # A replicated factor per rank is the memory wall; 3D crosses over to MUMPS at ~3k dofs.

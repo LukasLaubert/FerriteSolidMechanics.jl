@@ -64,8 +64,23 @@ mutable struct MMBState{S} <: AbstractMaterialState
     previous::S
 end
 
-update_state!(state::MMBState) = (state.previous = state.current; nothing)
-revert_state!(state::MMBState) = (state.current = state.previous; nothing)
+function update_state!(state::MMBState{S}) where {S}
+    if ismutabletype(S)
+        copy_state!(state.previous, state.current)
+    else
+        state.previous = state.current
+    end
+    return nothing
+end
+
+function revert_state!(state::MMBState{S}) where {S}
+    if ismutabletype(S)
+        copy_state!(state.current, state.previous)
+    else
+        state.current = state.previous
+    end
+    return nothing
+end
 
 """
     MaterialModelsBaseConvergenceError(error)
@@ -81,11 +96,20 @@ function Base.showerror(io::IO, err::MaterialModelsBaseConvergenceError)
     showerror(io, err.error)
 end
 
-# Helpful failure when the extension is not loaded (create_state then falls
-# back to NoState(), which routes the generic element kernel here).
-function material_response(w::FromMaterialModelsBase, strain, state, dt, cache=nothing)
+function _mmb_extension_error()
     throw(ArgumentError(
         "FromMaterialModelsBase requires the MaterialModelsBase package extension. " *
         "Run `import MaterialModelsBase` (install via " *
         "Pkg.add(url=\"https://github.com/KnutAM/MaterialModelsBase.jl\")) before assembling."))
+end
+
+# Fail fast when unloaded; delegate without overwriting the method.
+function create_state(w::FromMaterialModelsBase)
+    ext = Base.get_extension(@__MODULE__, :FerriteSolidMechanicsMaterialModelsBaseExt)
+    ext === nothing && _mmb_extension_error()
+    return ext._create_mmb_state(w)
+end
+
+function material_response(w::FromMaterialModelsBase, strain, state, dt, cache=nothing)
+    _mmb_extension_error()
 end

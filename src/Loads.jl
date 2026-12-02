@@ -156,6 +156,7 @@ close!(lh)
 The handler follows the pattern and keeps the same name as the `LoadHandler` of [FerriteAssembly.jl](https://github.com/KnutAM/FerriteAssembly.jl) (K. A. Meyer).
 
 Constructing from a [`GenericMaterialAssembler`](@ref) takes the `DofHandler`, the `thickness` and the quadrature orders from it, so external and internal forces are integrated consistently.
+It does not apply `assembler.ah` (alpha scaling).
 Passing a `DofHandler` instead is for drivers that assemble no internal forces; give the same `thickness` the assembler uses, because facet and body integrals scale with it exactly as `ke` and `re` do.
 
 `quadrature_order` accepts an `Int` for one order across all sub-dof-handlers, a `Vector{Int}` for one order each, and `nothing` to take the assembler's orders or, without an assembler, the interpolation default.
@@ -199,8 +200,15 @@ mutable struct LoadHandler
 end
 
 function LoadHandler(dh::DofHandler; thickness::Real = 1.0, quadrature_order = nothing)
+    isfinite(thickness) && thickness > 0 || throw(ArgumentError("thickness must be positive and finite, got $thickness"))
     n_sdh = length(dh.subdofhandlers)
+    n_sdh > 0 || throw(ArgumentError("DofHandler has no SubDofHandlers"))
+    for (si, sdh) in enumerate(dh.subdofhandlers)
+        isempty(sdh.cellset) && throw(ArgumentError("SubDofHandler $si has an empty cellset"))
+    end
+
     orders = _load_quadrature_orders(dh, quadrature_order, n_sdh)
+    all(>(0), orders) || throw(ArgumentError("quadrature_order entries must be positive, got $orders"))
 
     n_comp = Ferrite.n_components(get_ip(dh, 1))
     for si in 2:n_sdh
@@ -274,9 +282,12 @@ Closing resolves set names against the grid, builds the facet, cell and nodal in
 Entries prepared by an earlier call are left untouched, so `close!` may be called again after further `add!` calls.
 """
 function Ferrite.close!(lh::LoadHandler)
-    for i in (length(lh.prepared) + 1):length(lh.loads)
-        push!(lh.prepared, _prepare_load(lh, lh.loads[i], i))
+    n_already = length(lh.prepared)
+    newly_prepared = Any[]
+    for i in (n_already + 1):length(lh.loads)
+        push!(newly_prepared, _prepare_load(lh, lh.loads[i], i))
     end
+    append!(lh.prepared, newly_prepared)
     return lh
 end
 
@@ -352,8 +363,8 @@ end
     return Vec{D, Float64}(ntuple(i -> Float64(val[i]), D))
 end
 
-function _check_vector_return(f3, x, ncomp, what)
-    val = f3(x, 0.0, x)
+function _check_vector_return(f3, x, n, ncomp, what)
+    val = f3(x, 0.0, n)
     if val isa Number
         throw(ArgumentError("$what: the load function returned the scalar $val, but a vector of $ncomp components is required. Pressure takes a scalar function; Traction, NodalForce and BodyForce take a vector-valued one."))
     end
@@ -362,8 +373,8 @@ function _check_vector_return(f3, x, ncomp, what)
     return nothing
 end
 
-function _check_scalar_return(f3, x, what)
-    val = f3(x, 0.0, x)
+function _check_scalar_return(f3, x, n, what)
+    val = f3(x, 0.0, n)
     val isa Number || throw(ArgumentError(
         "$what: the load function returned a value of length $(length(val)), but Pressure requires a scalar function. Use Traction for a vector-valued surface load."))
     return nothing
@@ -378,26 +389,52 @@ function _available(names)
     return "available: " * join(sort!(collect(String.(names))), ", ")
 end
 
+function _validate_facets(grid, facets::Vector{FacetIndex}, what)
+    ncells = getncells(grid)
+    for (c, f) in facets
+        1 <= c <= ncells || throw(ArgumentError("$what: facet cell id $c is out of range 1:$ncells."))
+        nf = Ferrite.nfacets(grid.cells[c])
+        1 <= f <= nf || throw(ArgumentError("$what: local facet index $f on cell $c is out of range 1:$nf."))
+    end
+    return facets
+end
+
+function _validate_nodes(grid, nodes::Vector{Int}, what)
+    nn = getnnodes(grid)
+    for n in nodes
+        1 <= n <= nn || throw(ArgumentError("$what: node id $n is out of range 1:$nn."))
+    end
+    return nodes
+end
+
+function _validate_cells(grid, cells::Vector{Int}, what)
+    ncells = getncells(grid)
+    for c in cells
+        1 <= c <= ncells || throw(ArgumentError("$what: cell id $c is out of range 1:$ncells."))
+    end
+    return cells
+end
+
 function _resolve_facetset(grid, set::AbstractString, what)
     haskey(grid.facetsets, String(set)) || throw(ArgumentError(
         "$what: the grid has no facetset \"$set\" ($(_available(keys(grid.facetsets))))."))
-    return collect(FacetIndex, getfacetset(grid, String(set)))
+    return _validate_facets(grid, collect(FacetIndex, getfacetset(grid, String(set))), what)
 end
-_resolve_facetset(::Any, set, ::Any) = collect(FacetIndex, set)
+_resolve_facetset(grid, set, what) = _validate_facets(grid, unique!(collect(FacetIndex, set)), what)
 
 function _resolve_nodeset(grid, set::AbstractString, what)
     haskey(grid.nodesets, String(set)) || throw(ArgumentError(
         "$what: the grid has no nodeset \"$set\" ($(_available(keys(grid.nodesets))))."))
-    return sort!(collect(Int, getnodeset(grid, String(set))))
+    return _validate_nodes(grid, sort!(collect(Int, getnodeset(grid, String(set)))), what)
 end
-_resolve_nodeset(::Any, set, ::Any) = sort!(collect(Int, set))
+_resolve_nodeset(grid, set, what) = _validate_nodes(grid, unique!(sort!(collect(Int, set))), what)
 
 function _resolve_cellset(grid, set::AbstractString, what)
     haskey(grid.cellsets, String(set)) || throw(ArgumentError(
         "$what: the grid has no cellset \"$set\" ($(_available(keys(grid.cellsets))))."))
-    return sort!(collect(Int, getcellset(grid, String(set))))
+    return _validate_cells(grid, sort!(collect(Int, getcellset(grid, String(set)))), what)
 end
-_resolve_cellset(::Any, set, ::Any) = sort!(collect(Int, set))
+_resolve_cellset(grid, set, what) = _validate_cells(grid, unique!(sort!(collect(Int, set))), what)
 
 ##################
 # Values objects #
@@ -449,8 +486,12 @@ function _prepare_facet_load(lh::LoadHandler, set, f, i, load, allow_normal, sca
 
     X = Ferrite.get_coordinate_type(grid)
     f3 = _resolve_load_function(f, X, allow_normal, what)
-    probe = get_node_coordinate(grid, first(getcells(grid, facets[1][1]).nodes))
-    scalar_valued ? _check_scalar_return(f3, probe, what) : _check_vector_return(f3, probe, lh.n_comp, what)
+    g1 = first(groups)
+    reinit!(g1.cache, g1.entities[1])
+    reinit!(g1.values, g1.cache)
+    x_probe = spatial_coordinate(g1.values, 1, getcoordinates(g1.cache))
+    n_probe = getnormal(g1.values, 1)
+    scalar_valued ? _check_scalar_return(f3, x_probe, n_probe, what) : _check_vector_return(f3, x_probe, n_probe, lh.n_comp, what)
 
     return PreparedIntegral(groups, f3)
 end
@@ -477,7 +518,11 @@ function _prepare_load(lh::LoadHandler, load::BodyForce, i::Int)
 
     X = Ferrite.get_coordinate_type(grid)
     f3 = _resolve_load_function(load.f, X, false, what)
-    _check_vector_return(f3, get_node_coordinate(grid, first(getcells(grid, cells[1]).nodes)), lh.n_comp, what)
+    g1 = first(groups)
+    reinit!(g1.cache, g1.entities[1])
+    reinit!(g1.values, g1.cache)
+    x_probe = spatial_coordinate(g1.values, 1, getcoordinates(g1.cache))
+    _check_vector_return(f3, x_probe, x_probe, lh.n_comp, what)
 
     return PreparedIntegral(groups, f3)
 end
@@ -503,14 +548,14 @@ function _prepare_load(lh::LoadHandler, load::NodalForce, i::Int)
 
     X = Ferrite.get_coordinate_type(grid)
     f3 = _resolve_load_function(load.f, X, false, what)
-    _check_vector_return(f3, get_node_coordinate(grid, nodes[1]), lh.n_comp, what)
+    x_probe = get_node_coordinate(grid, nodes[1])
+    _check_vector_return(f3, x_probe, x_probe, lh.n_comp, what)
 
     scale = load.distribute ? 1.0 / length(nodes) : 1.0
     return PreparedNodal(nodes, dofs, scale, f3)
 end
 
-# Node-to-dof table, mirroring how Ferrite collects dofs for a Dirichlet condition
-# on a nodeset, and reaching exactly the nodes those constraints reach.
+# Node-to-dof table for continuous nodal interpolations (Lagrange / Serendipity).
 function _node_dof_table!(lh::LoadHandler)
     isnothing(lh._node_dofs) || return lh._node_dofs, lh._node_has_dofs
 
@@ -523,13 +568,24 @@ function _node_dof_table!(lh::LoadHandler)
     for (si, sdh) in enumerate(dh.subdofhandlers)
         ip = get_ip(dh, si)
         base_ip = _base_interpolation(ip)
+        if !(base_ip isa Union{Lagrange,Serendipity})
+            throw(ArgumentError(
+                "NodalForce requires a continuous nodal interpolation (Lagrange or Serendipity), " *
+                "got $(typeof(base_ip)) in SubDofHandler $si."))
+        end
         interpol_points = getnbasefunctions(base_ip)
         for cc in CellIterator(dh, sdh.cellset)
             cell_dofs = celldofs(cc)
             cell_nodes = cc.nodes
             for idx in 1:min(interpol_points, length(cell_nodes))
                 node = cell_nodes[idx]
-                has_dofs[node] && continue
+                if has_dofs[node]
+                    for c in 1:n_comp
+                        table[c, node] == cell_dofs[(idx - 1) * n_comp + c] || throw(ArgumentError(
+                            "NodalForce: node $node maps to inconsistent degrees of freedom across cells; nodal loads require shared nodal DOFs."))
+                    end
+                    continue
+                end
                 for c in 1:n_comp
                     table[c, node] = cell_dofs[(idx - 1) * n_comp + c]
                 end

@@ -18,7 +18,7 @@ MUMPS factorizes across `comm` and broadcasts the solution back, so all ranks re
 
 Before returning, `distributed_solve` checks `du` against `K * du ≈ residual` to a relative tolerance of `verify_rtol` and throws a [`DistributedSolveError`](@ref) when that check fails.
 The check exists because MUMPS reported success on a cluster run whose solution was wrong.
-It costs one sparse matrix-vector product per call (one per Newton iteration; on each rank's own copy and without synchronizing), which is negligible next to the factorization.
+It costs one sparse matrix-vector product per call (one per Newton iteration; each rank checks its own copy and synchronizes the pass/fail result across `comm`), which is negligible next to the factorization.
 A working solve satisfies it to roughly machine precision.
 Set `verify_rtol=0` to skip it.
 
@@ -42,7 +42,7 @@ In 2D, `K \\ residual` was faster at every size measured (291k: 52 s vs 62 s; 4.
 At 16M 2D dofs one replicated rank completed using 95 GB of memory while 18 ranks running `distributed_solve` were killed on a 256 GB node: each of them holds its own 4.3 GB copy of `K` on top of its share of the factorization, so at that scale fewer ranks save more memory than splitting the factorization does.
 [`recommended_solve_settings`](@ref) applies these rules to a given grid, keeping 18 ranks × 4 threads in 3D rather than the 36 × 2 layout the 273k row used.
 
-Launch it the opposite way from the threaded `K \\ residual`, which runs one rank with all 72 cores as threads: `distributed_solve` takes its parallelism from MPI processes instead, so run many ranks per node (18 to 36 on 72 cores) with a single BLAS thread each.
+Launch it the opposite way from the threaded `K \\ residual`, which runs one rank with all 72 cores as threads: `distributed_solve` takes its parallelism from MPI processes instead, so run many ranks per node (18 to 36 on 72 cores) with a single BLAS thread each and `OMP_NUM_THREADS=1` (so MUMPS does not spawn OpenMP threads per rank).
 At 18 ranks, 4 BLAS threads per rank measured 6.3× slower per solve than 1 thread.
 [`recommended_blas_threads`](@ref) applies to the replicated solve.
 The factorization communicates heavily between ranks, so these measurements all used the cluster's own MPI module rather than the build MPI.jl installs by default.
@@ -50,7 +50,7 @@ Use one node while the problem fits its RAM.
 At 273k dofs the run took 102 s on 1 node against 123 s on 2 and 76 s on 4, all at 18 ranks per node, while 36 ranks on the single node took 62 s and beat every one of them.
 At 985k dofs it took 377 s on 2 nodes, 708 s on 4 and 821 s on 8, the factorization itself accounting for 122 s, 233 s and 270 s per solve, so adding nodes bought no solve time at either size.
 Element assembly does scale with the ranks, from 0.168 s to 0.064 s per Newton iteration at 273k dofs over 18 to 72 ranks, but that saving is negligible next to the factorization.
-Furthremore, more nodes help only once the memory requires them.
+Furthermore, more nodes help only once the memory requires them.
 The MPI tutorial covers layout, mesh-size, and memory scaling.
 """
 function distributed_solve end
@@ -64,6 +64,7 @@ function distributed_solve end
 `phase` is `:verify` when MUMPS reported success but `K * du` did not reproduce `residual`, and `relative_residual` is then how far apart the two were, relative to `residual`, while `infog1` is `0`.
 
 `DistributedSolveError` subtypes [`LocalAssemblyFailure`](@ref), so a driver that shrinks `dt` and retries the step can catch it.
+Allocation or workspace failures (`infog1 == -13` or `-9`) generally will not resolve by shrinking `dt`.
 """
 struct DistributedSolveError <: LocalAssemblyFailure
     phase::Symbol

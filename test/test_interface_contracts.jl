@@ -1,12 +1,32 @@
 using Test
 using Ferrite
 using FerriteSolidMechanics
+using Tensors
 
 struct ImmutableStateMaterial <: AbstractMaterial end
 
 struct ImmutableCommitState <: AbstractMaterialState
     current::Float64
     previous::Float64
+end
+
+mutable struct ConstFieldState <: AbstractMaterialState
+    const vec::Vector{Float64}
+    const tag::Int
+    scalar::Float64
+end
+
+mutable struct UnionFieldState <: AbstractMaterialState
+    x::Union{Nothing,Vector{Float64}}
+    y
+end
+
+mutable struct TupleFieldState <: AbstractMaterialState
+    t::Tuple{Vector{Float64}}
+end
+
+mutable struct DictFieldState <: AbstractMaterialState
+    d::Dict{String,Vector{Float64}}
 end
 
 FerriteSolidMechanics.create_state(::ImmutableStateMaterial) = ImmutableCommitState(0.0, 0.0)
@@ -26,6 +46,10 @@ function FerriteSolidMechanics._assemble_element!(ke, re, states, ::ImmutableSta
 end
 
 @testset "Interface contracts" begin
+    @testset "no method ambiguities" begin
+        @test isempty(Test.detect_ambiguities(FerriteSolidMechanics))
+    end
+
     @testset "copy_state! replaces immutable array elements" begin
         dest = [ImmutableCommitState(0.0, 0.0)]
         src = [ImmutableCommitState(2.0, 1.0)]
@@ -33,6 +57,70 @@ end
         copy_state!(dest, src)
 
         @test dest[1] == src[1]
+    end
+
+    @testset "copy_state! edge cases" begin
+        # Immutable AbstractArrays (Tensor, UnitRange) and views
+        t_dest = zero(Tensor{2,2})
+        t_src = one(Tensor{2,2})
+        @test copy_state!(t_dest, t_src) == t_src
+        @test copy_state!(1:3, 2:4) == 2:4
+
+        backing = [0.0, 0.0, 0.0, 0.0]
+        v_dest = view(backing, 2:3)
+        copy_state!(v_dest, [5.0, 6.0])
+        @test backing == [0.0, 5.0, 6.0, 0.0]
+
+        # const fields on mutable structs (matching bitstype, in-place const Vector, mismatch throws)
+        c1 = ConstFieldState([0.0, 0.0], 7, 1.0)
+        c2 = ConstFieldState([3.0, 4.0], 7, 9.0)
+        copy_state!(c1, c2)
+        @test c1.vec == [3.0, 4.0]
+        @test c1.vec !== c2.vec
+        @test c1.scalar == 9.0
+        @test_throws ArgumentError copy_state!(c1, ConstFieldState([1.0, 2.0], 8, 9.0))
+
+        # Union / Any fields with differing concrete types
+        u1 = UnionFieldState(nothing, [1.0])
+        u2 = UnionFieldState([2.0, 3.0], nothing)
+        copy_state!(u1, u2)
+        @test u1.x == [2.0, 3.0]
+        @test u1.x !== u2.x
+        @test u1.y === nothing
+
+        # Tuple with mutable inner array does not alias src
+        tup1 = TupleFieldState(([0.0],))
+        tup2 = TupleFieldState(([4.0],))
+        copy_state!(tup1, tup2)
+        @test tup1.t[1] == [4.0]
+        @test tup1.t[1] !== tup2.t[1]
+
+        # Dict fields and self-copy
+        d1 = DictFieldState(Dict("a" => [1.0]))
+        d2 = DictFieldState(Dict("b" => [2.0]))
+        copy_state!(d1, d2)
+        @test d1.d == Dict("b" => [2.0])
+        @test d1.d["b"] !== d2.d["b"]
+        @test copy_state!(d1.d, d1.d) === d1.d
+
+        # #undef fields
+        arr_dest = Vector{Vector{Float64}}(undef, 2)
+        arr_src = Vector{Vector{Float64}}(undef, 2)
+        arr_src[1] = [10.0]
+        copy_state!(arr_dest, arr_src)
+        @test arr_dest[1] == [10.0] && arr_dest[1] !== arr_src[1]
+        @test !isassigned(arr_dest, 2)
+    end
+
+    @testset "FromMaterialModelsBase fails fast when extension is unloaded" begin
+        if Base.get_extension(FerriteSolidMechanics, :FerriteSolidMechanicsMaterialModelsBaseExt) === nothing
+            w = FromMaterialModelsBase(:dummy_material)
+            @test_throws ArgumentError create_state(w)
+            grid = generate_grid(Quadrilateral, (1, 1))
+            dh = DofHandler(grid); add!(dh, :u, Lagrange{RefQuadrilateral,1}()^2); close!(dh)
+            ch = ConstraintHandler(dh); close!(ch)
+            @test_throws ArgumentError create_assembler(w, dh, ch)
+        end
     end
 
     @testset "update_states! accepts replacement states" begin
@@ -45,17 +133,21 @@ end
         close!(ch)
 
         fem = create_assembler(ImmutableStateMaterial(), dh, ch)
-        workspace_kes = [workspace.kes[1] for workspace in fem._workspaces]
-        workspace_res = [workspace.res[1] for workspace in fem._workspaces]
+        workspace_ues = [workspace.ues[1] for workspace in fem._workspaces]
+        workspace_coords = [workspace.coords[1] for workspace in fem._workspaces]
         workspace_cvs = [workspace.cvs[1] for workspace in fem._workspaces]
+        cell_kes = copy(fem._cell_ke)
+        cell_res = copy(fem._cell_re)
 
         stiffness_matrix(fem, zeros(ndofs(dh)))
         stiffness_matrix(fem, zeros(ndofs(dh)))
 
-        # Workspace buffers must be reused, not reallocated, across calls
-        @test all(fem._workspaces[i].kes[1] === workspace_kes[i] for i in eachindex(workspace_kes))
-        @test all(fem._workspaces[i].res[1] === workspace_res[i] for i in eachindex(workspace_res))
+        # Workspace buffers and cell buffers must be reused, not reallocated, across calls
+        @test all(fem._workspaces[i].ues[1] === workspace_ues[i] for i in eachindex(workspace_ues))
+        @test all(fem._workspaces[i].coords[1] === workspace_coords[i] for i in eachindex(workspace_coords))
         @test all(fem._workspaces[i].cvs[1] === workspace_cvs[i] for i in eachindex(workspace_cvs))
+        @test all(fem._cell_ke[i] === cell_kes[i] for i in eachindex(cell_kes))
+        @test all(fem._cell_re[i] === cell_res[i] for i in eachindex(cell_res))
 
         for state in fem.states[1]
             @test state.current == 1.0
@@ -225,5 +317,17 @@ end
         @test 2.5 < r < 2.9
         # 2D is near-linear, and cheaper than 3D at equal dofs
         @test estimated_replicated_memory_gb(500_000, 2) < estimated_replicated_memory_gb(500_000, 3)
+
+        # SolveSettings input validation
+        @test_throws ArgumentError estimated_replicated_memory_gb(-1, 3)
+        @test_throws ArgumentError estimated_replicated_memory_gb(100, 4)
+        dh2d_v = DofHandler(generate_grid(Quadrilateral, (1, 1)))
+        add!(dh2d_v, :u, Lagrange{RefQuadrilateral,1}()^2); close!(dh2d_v)
+        @test_throws ArgumentError recommended_blas_threads(dh2d_v; ncores=0)
+        @test_throws ArgumentError recommended_blas_threads(dh2d_v; ranks_per_node=0)
+        @test_throws ArgumentError recommended_solve_settings(dh2d_v; cores_per_node=0)
+        @test_throws ArgumentError recommended_solve_settings(dh2d_v; memory_per_node_gb=0.0)
+        @test_throws ArgumentError recommended_solve_settings(dh2d_v; memory_per_node_gb=NaN)
+        @test_throws ArgumentError recommended_solve_settings(dh2d_v; memory_per_node_gb=Inf)
     end
 end

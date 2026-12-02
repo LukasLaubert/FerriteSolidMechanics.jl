@@ -295,13 +295,65 @@ end
     @test length(fem._sdh_owned_nonlinear[left_si]) == 1
     @test length(fem._sdh_owned_nonlinear[right_si]) == 1
     for ws in fem._workspaces
-        @test size(ws.kes[left_si]) == (fem._sdh_ndofs[left_si], fem._sdh_ndofs[left_si])
-        @test size(ws.kes[right_si]) == (fem._sdh_ndofs[right_si], fem._sdh_ndofs[right_si])
-        @test length(ws.res[left_si]) == fem._sdh_ndofs[left_si]
-        @test length(ws.res[right_si]) == fem._sdh_ndofs[right_si]
+        @test length(ws.ues[left_si]) == fem._sdh_ndofs[left_si]
+        @test length(ws.ues[right_si]) == fem._sdh_ndofs[right_si]
+        @test length(ws.coords[left_si]) == 4
+        @test length(ws.coords[right_si]) == 4
     end
+    @test size(fem._cell_ke[1]) == (fem._sdh_ndofs[left_si], fem._sdh_ndofs[left_si])
+    @test size(fem._cell_ke[2]) == (fem._sdh_ndofs[right_si], fem._sdh_ndofs[right_si])
+    @test length(fem._cell_re[1]) == fem._sdh_ndofs[left_si]
+    @test length(fem._cell_re[2]) == fem._sdh_ndofs[right_si]
 
     K, r = stiffness_matrix(fem, zeros(ndofs(dh)); dt=0.0)
     @test all(isfinite, K.nzval)
     @test all(isfinite, r)
+end
+
+struct InvalidAlphaSource end
+struct InvalidAlphaValues end
+FerriteSolidMechanics.create_alpha_values(::InvalidAlphaSource, cellvalues) = InvalidAlphaValues()
+FerriteSolidMechanics.alpha_value(::InvalidAlphaValues, ::Int) = 1.0
+
+@testset "assembler input validation and dt normalization" begin
+    grid = generate_grid(Quadrilateral, (2, 1))
+    addcellset!(grid, "left", [1])
+    addcellset!(grid, "right", [2])
+    dh = DofHandler(grid)
+    add!(dh, :u, Lagrange{RefQuadrilateral,1}()^2)
+    close!(dh)
+    ch = ConstraintHandler(dh)
+    close!(ch)
+
+    fem = create_assembler(PlaneStrain(NeoHooke(100.0, 0.3)), dh, ch)
+    @test_throws DimensionMismatch stiffness_matrix(fem, zeros(ndofs(dh) + 1))
+    @test_throws DimensionMismatch try_stiffness_matrix(fem, zeros(ndofs(dh) - 1))
+    @test_throws DimensionMismatch compute_stresses(fem, zeros(ndofs(dh) + 2))
+
+    # Integer dt works even with Float64-typed material routines (e.g. VEVP_MOAMMM)
+    @test all(isfinite, stiffness_matrix(fem, zeros(ndofs(dh)); dt=1)[2])
+    @test all(s -> all(isfinite, s), compute_stresses(fem, zeros(ndofs(dh)); dt=1))
+    moammm = VEVP_MOAMMM(6, 80.0, 40.0, 0.25, 0.3, 2.0, 1.0, 40.0, 10.0, 5.0, 1.0, 45.0, 10.0, 5.0, 1.0, 1.0, 0.1, 0.01,
+                         fill(40.0, 8), [1e-4,1e-3,1e-2,1e-1,1.0,1e1,1e2,1e3], fill(15.0, 8), [1e-4,1e-3,1e-2,1e-1,1.0,1e1,1e2,1e3])
+    fem_moammm = create_assembler(PlaneStrain(moammm), dh, ch; quadrature_order=1)
+    @test all(isfinite, stiffness_matrix(fem_moammm, zeros(ndofs(dh)); dt=1)[2])
+    @test all(s -> all(isfinite, s), compute_stresses(fem_moammm, zeros(ndofs(dh)); dt=1))
+
+    # thickness, quadrature_order copying, missing cellset, and AbstractDict support
+    @test_throws ArgumentError create_assembler(Hooke2D(100.0, 0.3), dh, ch; thickness=0.0)
+    @test_throws ArgumentError create_assembler(Hooke2D(100.0, 0.3), dh, ch; thickness=-1.0)
+    @test_throws ArgumentError create_assembler(Hooke2D(100.0, 0.3), dh, ch; thickness=NaN)
+    @test_throws ArgumentError create_assembler(Hooke2D(100.0, 0.3), dh, ch; quadrature_order=[0])
+    @test_throws ArgumentError create_assembler(Dict("missing_set" => Hooke2D(100.0, 0.3)), dh, ch)
+
+    qvec = [2]
+    fem_q = create_assembler(Hooke2D(100.0, 0.3), dh, ch; quadrature_order=qvec)
+    qvec[1] = 99
+    @test fem_q.quadrature_orders == [2]
+
+    pairs_dict = Base.ImmutableDict("left" => Hooke2D(100.0, 0.3), "right" => Hooke2D(50.0, 0.3))
+    fem_dict = create_assembler(pairs_dict, dh, ch)
+    @test length(fem_dict.linear_cells) == 2
+
+    @test_throws ArgumentError create_assembler(Hooke2D(100.0, 0.3), dh, ch; ah=InvalidAlphaSource())
 end

@@ -6,11 +6,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
-## [0.2.1] - 2026-11-09
+## [0.2.1] - 2026-12-02
 
 ### Added
 
 - `compute_qp_stress(mat, cv, qp, u_local, state; dt=0.0, alphavalues=nothing)` evaluates the single quadrature point stress path of `compute_stresses` without an assembler.
+
+### Fixed
+
+- `copy_state!` now handles immutable `AbstractArray` subtypes (`Tensor`, `UnitRange`, views), `const` fields on mutable structs, abstract or `Union` fields whose values differ in type, mutable elements inside `Tuple`s (without aliasing), `AbstractDict`s, `#undef` fields, and offset array indices.
+- Finite-strain `PlaneStress` now damps local Newton steps that would drive `F̄₃₃ <= 0` and checks for non-finite residuals, derivatives, and steps. Models with `log(J)` terms now raise a recoverable `PlaneStressConvergenceError` under extreme tension instead of an unrecoverable `DomainError` or an inverted `F̄₃₃ < 0` branch.
+- `ZeroOutOfPlaneStress` validates `tol` and `maxiter` in its constructor, and `material_response` for finite-strain `PlaneStress` now accepts bare inner states such as `NoState()`.
+- `compute_stresses` and `compute_qp_stress` for wrapped `PlaneStrain` and `PlaneStress` materials now evaluate `material_stress` directly and solve `σ̄₃₃ = 0` for finite-strain `PlaneStress` warm-started from `out33_current`. Previously, finite-strain `PlaneStress` reused stale `out33_current` values, and both finite-strain wrappers called `compute_PK1_3D` with `dt`, which re-evolved viscous states when `dt > 0`.
+- The default `material_stress` fallback now evaluates `material_response` on a copy of mutable states, so calling `compute_stresses` before `update_states!` cannot overwrite converged trial states.
+- `distributed_solve` now synchronizes its `verify_rtol` backward-error check across `comm`, preventing an MPI deadlock when a borderline residual fails on only a subset of ranks.
+- `LoadHandler` now probes facet loads at the first facet's first quadrature point with its outward normal `getnormal` instead of passing a vertex coordinate as `n`. `close!` now builds all new load entries before committing them, leaving the handler unchanged if a load fails validation.
+- `LoadHandler` now validates `thickness`, `quadrature_order`, and user-passed facet, node, and cell collections (deduplicating and bounds-checking indices). `NodalForce` rejects non-nodal interpolations and inconsistent node-to-DOF mappings.
+- `TimeStepController` now marks its configuration fields (`dt_min`, `dt_max`, `shrink`, `grow`, `max_rejections`) as `const`, guards step-size underflow (`:dt_underflow`) and overflow to `Inf`, and reports consistent `rejections` counts across all exhaustion errors.
+- `recommended_blas_threads`, `estimated_replicated_memory_gb`, and `recommended_solve_settings` now validate their inputs. The docstrings now document that `recommended_blas_threads` is MPI-collective on 3D grids when `ranks_per_node` is omitted, and match the implementation's `cld` rank counts.
+- `FromMaterialModelsBase` now fails immediately in `create_state` and `create_assembler` when `MaterialModelsBase` is not loaded, copies mutable inner states safely on `update_state!` and `revert_state!`, and provides a `material_stress` method.
+- `GenericMaterialAssembler` now validates displacement vector lengths, `thickness`, `quadrature_order`, empty `SubDofHandler`s, and cellset names, copies `quadrature_order::Vector{Int}`, accepts any `AbstractDict{<:AbstractString,<:AbstractMaterial}`, normalizes `dt` to `Float64`, synchronizes linear preassembly errors across MPI ranks, and recognizes `CapturedException` in `try_stiffness_matrix`.
+
+### Changed
+
+- `GenericMaterialAssembler` now assembles directly into its per-cell buffers using task-local displacement and coordinate scratch arrays (`getcoordinates!`), reuses one `allocate_material_cache` per `(workspace, material)`, validates `reinit!(av, cellid)` once at construction, and uses per-cell function barriers in `compute_stresses`, `update_states!`, and `revert_states!`.
+- Small-strain generic element assembly mirrors the symmetric stiffness lower triangle once per element after the quadrature loop.
+- `AbstractHyperelastic`, `J2Plasticity`, `PlaneStrain`, and `PlaneStress` now implement `material_stress` directly, avoiding tangent computation during stress postprocessing.
+- Finite-strain `PlaneStress` with `tangent_source == compute_PK1_3D` now differentiates only the 5 active deformation-gradient components `(F₁₁, F₂₁, F₁₂, F₂₂, F₃₃)` instead of all 9.
 
 ## [0.2.0] - 2026-08-28
 

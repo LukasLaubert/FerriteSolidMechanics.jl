@@ -184,9 +184,11 @@ end
     bug = ArgumentError("not recoverable")
 
     @test FerriteSolidMechanics._recoverable_local_assembly_failure(recoverable) === recoverable
+    @test FerriteSolidMechanics._recoverable_local_assembly_failure(CapturedException(recoverable, Any[])) === recoverable
     @test FerriteSolidMechanics._recoverable_local_assembly_failure(CompositeException([recoverable])) === recoverable
     @test FerriteSolidMechanics._recoverable_local_assembly_failure(CompositeException([recoverable, DummyLocalAssemblyFailure()])) === recoverable
     @test FerriteSolidMechanics._recoverable_local_assembly_failure(bug) === nothing
+    @test FerriteSolidMechanics._recoverable_local_assembly_failure(CapturedException(bug, Any[])) === nothing
     @test FerriteSolidMechanics._recoverable_local_assembly_failure(CompositeException([recoverable, bug])) === nothing
 end
 

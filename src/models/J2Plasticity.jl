@@ -125,6 +125,27 @@ function compute_stress_tangent(ϵ::SymmetricTensor{2, 3}, material::J2Plasticit
     end
 end
 
+function _j2_stress(ϵ::SymmetricTensor{2, 3}, material::J2Plasticity, state::J2PlasticityStateInternal)
+    G = material.G
+    H = material.H
+
+    σᵗ = material.Dᵉ ⊡ (ϵ - state.ϵᵖ)
+    sᵗ = dev(σᵗ)
+    J₂ = 0.5 * sᵗ ⊡ sᵗ
+    σᵗₑ = sqrt(3.0 * J₂)
+    σʸ = material.σ₀ + H * state.k
+    φᵗ = σᵗₑ - σʸ
+
+    if φᵗ <= 0.0
+        return σᵗ
+    else
+        h = H + 3G
+        μ = φᵗ / h
+        c1 = 1 - 3G * μ / σᵗₑ
+        return c1 * sᵗ + vol(σᵗ)
+    end
+end
+
 # --- Constitutive interface (small-strain) ---
 
 kinematics(::J2Plasticity) = SmallStrain()
@@ -137,6 +158,9 @@ function material_response(mp::J2Plasticity, ε::SymmetricTensor{2,3}, state::J2
     return compute_stress_tangent(ε, mp, state.previous)
 end
 
-# Stress output and the 2D wrapper hooks (compute_PK1_3D / update_state_from_3D!)
-# are derived generically for SmallStrain materials from material_response – see
-# ModelHelpers.jl. A small-strain history model needs only material_response.
+function material_stress(mp::J2Plasticity, ε::SymmetricTensor{2,3}, state::J2PlasticityState, dt, cache=nothing)
+    return _j2_stress(ε, mp, state.current)
+end
+
+# 2D wrapper hooks (compute_PK1_3D / update_state_from_3D!) are derived generically
+# for SmallStrain materials from material_response; see ModelHelpers.jl.

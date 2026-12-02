@@ -71,6 +71,12 @@ It is the closure behind [`PlaneStress`](@ref); construct it through that wrappe
 struct ZeroOutOfPlaneStress
     tol::Float64
     maxiter::Int
+
+    function ZeroOutOfPlaneStress(tol::Real, maxiter::Integer)
+        isfinite(tol) && tol > 0 || throw(ArgumentError("PlaneStress tolerance must be positive and finite, got $tol"))
+        maxiter > 0 || throw(ArgumentError("PlaneStress maxiter must be positive, got $maxiter"))
+        return new(Float64(tol), Int(maxiter))
+    end
 end
 
 """
@@ -123,6 +129,7 @@ The in-plane tangent follows by static condensation of that constraint.
 
 For a linear small-strain model the constraint is affine, so the solve converges in one step and the condensed tangent is constant.
 [`is_linear`](@ref) is forwarded in that case and `PlaneStress(Hooke(E, ν))` is preassembled, matching `Hooke2D(E, ν; plane_stress=true)`.
+Condensing only `ε₃₃` or `F̄₃₃` (with zero out-of-plane shear) enforces zero out-of-plane shear stress only for materials symmetric about the `x₁–x₂` plane, such as isotropic or aligned orthotropic models.
 
 ### Keyword arguments
 
@@ -133,11 +140,8 @@ const PlaneStress{M} = Reduced{ZeroOutOfPlaneStress,M}
 
 PlaneStrain(model::AbstractMaterial) = Reduced(Prescribed(), model)
 
-function PlaneStress(model::AbstractMaterial; tol::Real=1e-10, maxiter::Integer=20)
-    tol > 0 || throw(ArgumentError("PlaneStress tolerance must be positive, got $tol"))
-    maxiter > 0 || throw(ArgumentError("PlaneStress maxiter must be positive, got $maxiter"))
-    return Reduced(ZeroOutOfPlaneStress(Float64(tol), Int(maxiter)), model)
-end
+PlaneStress(model::AbstractMaterial; tol::Real=1e-10, maxiter::Integer=20) =
+    Reduced(ZeroOutOfPlaneStress(tol, maxiter), model)
 
 kinematics(r::Reduced) = kinematics(r.model)
 # Safe to forward: the subtracted term D[ij,33]*D[33,kl]/D[33,33] is itself symmetric
@@ -209,31 +213,43 @@ end
 # --- 3. Small-strain reduction ---
 
 """
-    _resolve_eps_3D(closure, model, ε2D, state, dt, cache) -> (σ3D, D3D, new_state)
+    _resolve_eps_3D(closure, model, ε2D, state, dt, cache) -> (σ3D, D3D, new_state, ε33)
 
 Close the out-of-plane strain of a [`SmallStrain`](@ref) model and return its 3D response there.
-[`Prescribed`](@ref) embeds `ε̄₃₃ = 0` directly; [`ZeroOutOfPlaneStress`](@ref) solves `σ₃₃(ε̄₃₃) = 0` by Newton iteration on the model's own `D[3,3,3,3]`, appends the converged `ε̄₃₃` to its return, and accepts an initial guess for it.
+[`Prescribed`](@ref) embeds `ε̄₃₃ = 0` directly; [`ZeroOutOfPlaneStress`](@ref) solves `σ₃₃(ε̄₃₃) = 0` by Newton iteration on the model's own `D[3,3,3,3]`, returning the converged `ε̄₃₃` as its fourth value and accepting an initial guess for it.
 """
-_resolve_eps_3D(::Prescribed, model, ε2D, state, dt, cache) = material_response(model, embed_eps_2D_to_3D(ε2D), state, dt, cache)
+function _resolve_eps_3D(::Prescribed, model, ε2D::SymmetricTensor{2,2,T}, state, dt, cache) where {T}
+    σ3D, D3D, new_state = material_response(model, embed_eps_2D_to_3D(ε2D), state, dt, cache)
+    return σ3D, D3D, new_state, zero(T)
+end
 
 function _resolve_eps_3D(closure::ZeroOutOfPlaneStress, model, ε2D::SymmetricTensor{2,2,T}, state, dt, cache, ε33_init=zero(T)) where {T}
     ε33 = T(ε33_init)
+    isfinite(ε33) || throw(PlaneStressConvergenceError(:nonfinite_strain, ε33; iterations=0))
     local σ3D, D3D, new_state
     converged = false
     last_res = T(NaN)
+    R = real(float(T))
     for iter in 1:closure.maxiter
         σ3D, D3D, new_state = material_response(model, embed_eps_2D_to_3D(ε2D, ε33), state, dt, cache)
         res = σ3D[3, 3]
+        norm_σ = norm(σ3D)
         last_res = res
-        if abs(res) <= closure.tol * max(norm(σ3D), one(T))
+        if !isfinite(res) || !isfinite(norm_σ)
+            throw(PlaneStressConvergenceError(:nonfinite_residual, ε33; residual=res, iterations=iter))
+        end
+        if abs(res) <= closure.tol * max(norm_σ, one(T))
             converged = true
             break
         end
         dσ33_dε33 = D3D[3, 3, 3, 3]
-        if abs(dσ33_dε33) <= sqrt(eps(real(float(T))))
+        norm_D = norm(D3D)
+        if !isfinite(dσ33_dε33) || !isfinite(norm_D) || abs(dσ33_dε33) <= sqrt(eps(R)) * max(norm_D, one(R))
             throw(PlaneStressConvergenceError(:small_newton_derivative, dσ33_dε33; residual=res, iterations=iter))
         end
-        ε33 -= res / dσ33_dε33
+        step = res / dσ33_dε33
+        isfinite(step) || throw(PlaneStressConvergenceError(:nonfinite_step, ε33; residual=res, iterations=iter))
+        ε33 -= step
     end
     converged || throw(PlaneStressConvergenceError(:local_newton_nonconvergence, ε33; residual=last_res, iterations=closure.maxiter))
     return σ3D, D3D, new_state, ε33
@@ -251,9 +267,10 @@ restrict_tangent_2D(D::AbstractTensor{4,3}) = _tangent_2D(D, (i, j, k, l) -> D[i
 # D2D[i,j,k,l] = D[i,j,k,l] - D[i,j,3,3]*D[3,3,k,l] / D[3,3,3,3]
 function condense_tangent_2D(D::AbstractTensor{4,3,T}) where {T}
     D3333 = D[3, 3, 3, 3]
+    norm_D = norm(D)
     # Relative check: an absolute floor misses D3333 when it is tiny compared to norm(D)
     R = real(float(T))
-    if abs(D3333) <= sqrt(eps(R)) * max(norm(D), one(R))
+    if !isfinite(D3333) || !isfinite(norm_D) || abs(D3333) <= sqrt(eps(R)) * max(norm_D, one(R))
         throw(PlaneStressConvergenceError(:singular_condensation, D3333))
     end
     return _tangent_2D(D, (i, j, k, l) -> D[i, j, k, l] - D[i, j, 3, 3] * D[3, 3, k, l] / D3333)
@@ -263,7 +280,7 @@ _reduce_D_2D(::Prescribed, D) = restrict_tangent_2D(D)
 _reduce_D_2D(::ZeroOutOfPlaneStress, D) = condense_tangent_2D(D)
 
 function material_response(r::Reduced, ε2D::SymmetricTensor{2,2}, state, dt, cache=nothing)
-    σ3D, D3D, new_state = _resolve_eps_3D(r.closure, r.model, ε2D, state, dt, cache)
+    σ3D, D3D, new_state, _ = _resolve_eps_3D(r.closure, r.model, ε2D, state, dt, cache)
     return extract_sigma_2D(σ3D), _reduce_D_2D(r.closure, D3D), new_state
 end
 
@@ -303,10 +320,66 @@ end
 material_response(r::PlaneStress, F2D::Tensor{2,2}, state::PlaneStressStateWrapper, dt, cache=nothing) =
     _reduce_plane_stress(tangent_source(r.model), r.closure, r.model, F2D, state, dt, cache)
 
+function material_response(r::PlaneStress, F2D::Tensor{2,2}, state, dt, cache=nothing)
+    wrapper = PlaneStressStateWrapper(state, 1.0, 1.0)
+    P2D, dP2D, _ = _reduce_plane_stress(tangent_source(r.model), r.closure, r.model, F2D, wrapper, dt, cache)
+    return P2D, dP2D, wrapper.inner
+end
+
+struct _PlaneStressTag end
+
+function _condense_plane_stress_5dual(model, F2D::Tensor{2,2,T}, F33::T, dt, inner) where {T<:Real}
+    o, z0 = one(T), zero(T)
+    D = Tensors.Dual{_PlaneStressTag,T,5}
+    f11 = Tensors.Dual{_PlaneStressTag}(F2D[1, 1], o, z0, z0, z0, z0)
+    f21 = Tensors.Dual{_PlaneStressTag}(F2D[2, 1], z0, o, z0, z0, z0)
+    f12 = Tensors.Dual{_PlaneStressTag}(F2D[1, 2], z0, z0, o, z0, z0)
+    f22 = Tensors.Dual{_PlaneStressTag}(F2D[2, 2], z0, z0, z0, o, z0)
+    f33 = Tensors.Dual{_PlaneStressTag}(F33, z0, z0, z0, z0, o)
+    z = zero(f11)
+    F3D_d = Tensor{2,3,D}((f11, f21, z, f12, f22, z, z, z, f33))
+    P3D_d = Tensor{2,3}(compute_PK1_3D(model, F3D_d, dt, inner))
+    p11, p21, p12, p22, p33 = P3D_d[1, 1], P3D_d[2, 1], P3D_d[1, 2], P3D_d[2, 2], P3D_d[3, 3]
+    D3333 = Tensors.partials(p33, 5)
+    norm_sq = zero(T)
+    for p in (p11, p21, p12, p22, p33)
+        for k in 1:5
+            v = Tensors.partials(p, k)
+            norm_sq += v * v
+        end
+    end
+    R = real(float(T))
+    norm_D = sqrt(norm_sq)
+    if !isfinite(D3333) || !isfinite(norm_D) || abs(D3333) <= sqrt(eps(R)) * max(norm_D, one(R))
+        throw(PlaneStressConvergenceError(:singular_condensation, D3333))
+    end
+    pidx(k, l) = k + 2 * (l - 1)
+    P_ij(i, j) = i == 1 ? (j == 1 ? p11 : p12) : (j == 1 ? p21 : p22)
+    return Tensor{4,2,T}((i, j, k, l) -> begin
+        p = P_ij(i, j)
+        idx = pidx(k, l)
+        Tensors.partials(p, idx) - Tensors.partials(p, 5) * Tensors.partials(p33, idx) / D3333
+    end)
+end
+
+@inline function _damped_positive_step(F33::Real, res::Real, dP33_dF33::Real, iter::Int)
+    step = res / dP33_dF33
+    isfinite(step) || throw(PlaneStressConvergenceError(:nonfinite_step, F33; residual=res, iterations=iter))
+    F33_next = F33 - step
+    # Keep F33 > 0 to avoid DomainError in log(J) models
+    if !(F33_next > 0.0)
+        F33_next = 0.5 * F33
+    end
+    (isfinite(F33_next) && F33_next > 0.0) ||
+        throw(PlaneStressConvergenceError(:nonpositive_stretch, F33_next; residual=res, iterations=iter))
+    return F33_next
+end
+
 # ∂P̄₃₃/∂F̄₃₃ is an entry of the tangent material_response already returned, so the local
 # solve needs no AD either, and the condensation reuses the same tangent.
 function _reduce_plane_stress(::typeof(material_response), closure, model, F2D::Tensor{2,2}, state::PlaneStressStateWrapper, dt, cache)
     F33 = state.out33_previous  # warm start from previous converged value
+    (isfinite(F33) && F33 > 0.0) || throw(PlaneStressConvergenceError(:nonpositive_stretch, F33; iterations=0))
     converged = false
     last_res = NaN
     F3D = embed_F_2D_to_3D(F2D, F33)
@@ -314,16 +387,20 @@ function _reduce_plane_stress(::typeof(material_response), closure, model, F2D::
     for iter in 1:closure.maxiter
         P3D, dP3D, new_inner = material_response(model, F3D, state.inner, dt, cache)
         res = P3D[3, 3]
+        norm_P = norm(P3D)
         last_res = res
-        if abs(res) <= closure.tol * max(norm(P3D), 1.0)
+        (!isfinite(res) || !isfinite(norm_P)) &&
+            throw(PlaneStressConvergenceError(:nonfinite_residual, F33; residual=res, iterations=iter))
+        if abs(res) <= closure.tol * max(norm_P, 1.0)
             converged = true
             break
         end
         dP33_dF33 = dP3D[3, 3, 3, 3]
-        if abs(dP33_dF33) <= sqrt(eps(Float64))
+        norm_dP = norm(dP3D)
+        if !isfinite(dP33_dF33) || !isfinite(norm_dP) || abs(dP33_dF33) <= sqrt(eps(Float64)) * max(norm_dP, 1.0)
             throw(PlaneStressConvergenceError(:small_newton_derivative, dP33_dF33; residual=res, iterations=iter))
         end
-        F33 -= res / dP33_dF33
+        F33 = _damped_positive_step(F33, res, dP33_dF33, iter)
         F3D = embed_F_2D_to_3D(F2D, F33)
     end
     converged || throw(PlaneStressConvergenceError(:local_newton_nonconvergence, F33; residual=last_res, iterations=closure.maxiter))
@@ -334,6 +411,7 @@ end
 
 function _reduce_plane_stress(::typeof(compute_PK1_3D), closure, model, F2D::Tensor{2,2}, state::PlaneStressStateWrapper, dt, cache)
     F33 = state.out33_previous  # warm start from previous converged value
+    (isfinite(F33) && F33 > 0.0) || throw(PlaneStressConvergenceError(:nonpositive_stretch, F33; iterations=0))
     converged = false
     last_res = NaN
     F3D = embed_F_2D_to_3D(F2D, F33)
@@ -341,9 +419,12 @@ function _reduce_plane_stress(::typeof(compute_PK1_3D), closure, model, F2D::Ten
     for iter in 1:closure.maxiter
         P3D = Tensor{2,3}(compute_PK1_3D(model, F3D, dt, state.inner))
         res = P3D[3, 3]
+        norm_P = norm(P3D)
         last_res = res
+        (!isfinite(res) || !isfinite(norm_P)) &&
+            throw(PlaneStressConvergenceError(:nonfinite_residual, F33; residual=res, iterations=iter))
         # Relative to the stress scale, so tol means the same for a soft and a stiff material
-        if abs(res) <= closure.tol * max(norm(P3D), 1.0)
+        if abs(res) <= closure.tol * max(norm_P, 1.0)
             converged = true
             break
         end
@@ -352,19 +433,18 @@ function _reduce_plane_stress(::typeof(compute_PK1_3D), closure, model, F2D::Ten
                 F3D_ = embed_F_2D_to_3D(F2D, F33_)
                 Tensor{2,3}(compute_PK1_3D(model, F3D_, dt, state.inner))[3, 3]
             end, F33)
-        if abs(dP33_dF33) <= sqrt(eps(Float64))
+        if !isfinite(dP33_dF33) || abs(dP33_dF33) <= sqrt(eps(Float64)) * max(norm_P, 1.0)
             throw(PlaneStressConvergenceError(:small_newton_derivative, dP33_dF33; residual=res, iterations=iter))
         end
-        F33 -= res / dP33_dF33
+        F33 = _damped_positive_step(F33, res, dP33_dF33, iter)
         F3D = embed_F_2D_to_3D(F2D, F33)
     end
     converged || throw(PlaneStressConvergenceError(:local_newton_nonconvergence, F33; residual=last_res, iterations=closure.maxiter))
     state.out33_current = F33
 
-    # Tangent at the converged F33
-    dP3D = Tensors.gradient(F_ -> Tensor{2,3}(compute_PK1_3D(model, F_, dt, state.inner)), F3D)
+    # Condensed tangent at the converged F33 (5 active components)
     P2D = extract_P_2D(P3D)
-    dP2D_dF2D = condense_tangent_2D(dP3D)
+    dP2D_dF2D = _condense_plane_stress_5dual(model, F2D, F33, dt, state.inner)
 
     # Update internal 3D state variables at the converged F33
     updated_inner = update_state_from_3D!(state.inner, model, F3D, dt)
@@ -377,26 +457,85 @@ end
 
 # --- 5. Stress output ---
 
-_compute_stress_qp(r::Reduced, cv, av, qp, ul, state::AbstractMaterialState, dt=0.0) = _reduced_stress_qp(kinematics(r.model), r, cv, av, qp, ul, state, dt)
+@inline _embed_out33(::FiniteStrain, F2D, out33) = embed_F_2D_to_3D(F2D, out33)
+@inline _embed_out33(::SmallStrain, ε2D, out33) = embed_eps_2D_to_3D(ε2D, out33)
 
-function _reduced_stress_qp(::FiniteStrain, r, cv, av, qp, ul, state, dt)
-    F33, inner = _stress_point(r.closure, state)
-    F3D = embed_F_2D_to_3D(deformation_gradient(cv, qp, ul), F33)
-    P3D = Tensor{2,3}(compute_PK1_3D(r.model, F3D, dt, inner))
-    return extract_P_2D((P3D ⋅ F3D') / det(F3D))  # Cauchy 2D is just the in-plane part of Cauchy 3D
+# Solve σ₃₃(out33) = 0 via material_stress without mutating state.
+function _resolve_out33_stress(kin::AbstractKinematics, closure::ZeroOutOfPlaneStress, model, strain2D, inner, dt, cache, out33_init::Real)
+    positive = kin isa FiniteStrain
+    x = if positive
+        (isfinite(out33_init) && out33_init > 0.0) ? Float64(out33_init) : 1.0
+    else
+        isfinite(out33_init) ? Float64(out33_init) : 0.0
+    end
+
+    σ3D = material_stress(model, _embed_out33(kin, strain2D, x), inner, dt, cache)
+    res = σ3D[3, 3]
+    norm_σ = norm(σ3D)
+    (!isfinite(res) || !isfinite(norm_σ)) &&
+        throw(PlaneStressConvergenceError(:nonfinite_residual, x; residual=res, iterations=0))
+    if abs(res) <= closure.tol * max(norm_σ, 1.0)
+        return σ3D
+    end
+
+    has_prev = false
+    x_prev = x
+    res_prev = res
+    rtol_eps = sqrt(eps(Float64))
+    for iter in 1:closure.maxiter
+        dg = NaN
+        if has_prev && abs(x - x_prev) > rtol_eps * max(abs(x), 1.0)
+            dg = (res - res_prev) / (x - x_prev)
+        end
+        if !isfinite(dg) || abs(dg) <= rtol_eps * max(norm_σ, 1.0)
+            h = rtol_eps * max(abs(x), 1.0)
+            σ_h = material_stress(model, _embed_out33(kin, strain2D, x + h), inner, dt, cache)
+            dg = (σ_h[3, 3] - res) / h
+        end
+        if !isfinite(dg) || abs(dg) <= rtol_eps * max(norm_σ, 1.0)
+            throw(PlaneStressConvergenceError(:small_newton_derivative, dg; residual=res, iterations=iter))
+        end
+        x_next = if positive
+            _damped_positive_step(x, res, dg, iter)
+        else
+            step = res / dg
+            isfinite(step) || throw(PlaneStressConvergenceError(:nonfinite_step, x; residual=res, iterations=iter))
+            xn = x - step
+            isfinite(xn) || throw(PlaneStressConvergenceError(:nonfinite_step, x; residual=res, iterations=iter))
+            xn
+        end
+
+        x_prev = x
+        res_prev = res
+        has_prev = true
+        x = x_next
+
+        σ3D = material_stress(model, _embed_out33(kin, strain2D, x), inner, dt, cache)
+        res = σ3D[3, 3]
+        norm_σ = norm(σ3D)
+        (!isfinite(res) || !isfinite(norm_σ)) &&
+            throw(PlaneStressConvergenceError(:nonfinite_residual, x; residual=res, iterations=iter))
+        if abs(res) <= closure.tol * max(norm_σ, 1.0)
+            return σ3D
+        end
+    end
+    throw(PlaneStressConvergenceError(:local_newton_nonconvergence, x; residual=res, iterations=closure.maxiter))
 end
 
-# out33_current is the best available estimate for stress output
-@inline _stress_point(::Prescribed, state) = (1.0, state)
-@inline _stress_point(::ZeroOutOfPlaneStress, state::PlaneStressStateWrapper) = (state.out33_current, state.inner)
+material_stress(r::PlaneStrain, ε2D::SymmetricTensor{2,2}, state, dt, cache=nothing) =
+    extract_sigma_2D(material_stress(r.model, embed_eps_2D_to_3D(ε2D), state, dt, cache))
 
-_reduced_stress_qp(::SmallStrain, r::PlaneStrain, cv, av, qp, ul, state, dt) =
-    extract_sigma_2D(material_stress(r.model, embed_eps_2D_to_3D(function_symmetric_gradient(cv, qp, ul)), state, dt, allocate_material_cache(r.model)))
+material_stress(r::PlaneStrain, F2D::Tensor{2,2}, state, dt, cache=nothing) =
+    extract_P_2D(material_stress(r.model, embed_F_2D_to_3D(F2D, 1.0), state, dt, cache))
 
-# The recorded ε̄₃₃ warm-starts the same solve, so σ̄₃₃ = 0 still holds for any `u`;
-# a preassembled linear cell carries no state and falls back to the cold solve.
-_reduced_stress_qp(::SmallStrain, r::PlaneStress, cv, av, qp, ul, state::PlaneStressStateWrapper, dt) =
-    extract_sigma_2D(_resolve_eps_3D(r.closure, r.model, function_symmetric_gradient(cv, qp, ul), state.inner, dt, allocate_material_cache(r.model), state.out33_current)[1])
+material_stress(r::PlaneStress, ε2D::SymmetricTensor{2,2}, state::PlaneStressStateWrapper, dt, cache=nothing) =
+    extract_sigma_2D(_resolve_out33_stress(SmallStrain(), r.closure, r.model, ε2D, state.inner, dt, cache, state.out33_current))
 
-_reduced_stress_qp(::SmallStrain, r::PlaneStress, cv, av, qp, ul, state, dt) =
-    extract_sigma_2D(_resolve_eps_3D(r.closure, r.model, function_symmetric_gradient(cv, qp, ul), state, dt, allocate_material_cache(r.model))[1])
+material_stress(r::PlaneStress, ε2D::SymmetricTensor{2,2}, state, dt, cache=nothing) =
+    extract_sigma_2D(_resolve_out33_stress(SmallStrain(), r.closure, r.model, ε2D, state, dt, cache, 0.0))
+
+material_stress(r::PlaneStress, F2D::Tensor{2,2}, state::PlaneStressStateWrapper, dt, cache=nothing) =
+    extract_P_2D(_resolve_out33_stress(FiniteStrain(), r.closure, r.model, F2D, state.inner, dt, cache, state.out33_current))
+
+material_stress(r::PlaneStress, F2D::Tensor{2,2}, state, dt, cache=nothing) =
+    extract_P_2D(_resolve_out33_stress(FiniteStrain(), r.closure, r.model, F2D, state, dt, cache, 1.0))

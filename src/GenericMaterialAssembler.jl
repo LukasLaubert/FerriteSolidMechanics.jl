@@ -1,8 +1,9 @@
-struct AssemblyWorkspace
-    kes::Vector{Matrix{Float64}}   # sdh_index -> exact-size element stiffness
-    res::Vector{Vector{Float64}}   # sdh_index -> exact-size element residual
+struct AssemblyWorkspace{V}
+    ues::Vector{Vector{Float64}}   # sdh_index -> exact-size element displacement buffer
+    coords::Vector{Vector{V}}     # sdh_index -> exact-size cell coordinate buffer
     cvs::Vector{Any}
     avs::Vector{Any}
+    mat_caches::Vector{Any}       # mat_index -> reusable material cache
 end
 
 """
@@ -16,13 +17,15 @@ It also caches sub-dofhandler metadata, task-owned workspaces for parallel assem
 Construct it with [`create_assembler`](@ref), then call [`stiffness_matrix`](@ref), [`compute_forces`](@ref), [`compute_stresses`](@ref), and [`update_states!`](@ref).
 The Concepts page describes the assembly and state-management model.
 """
-struct GenericMaterialAssembler{AH,ST}
+struct GenericMaterialAssembler{AH,ST,V}
     K_linear::SparseMatrixCSC{Float64,Int}
     K_tangent::SparseMatrixCSC{Float64,Int}
     r::Vector{Float64}
 
     materials::Vector{AbstractMaterial}
     cell_to_mat_idx::Vector{Int}
+    _mat_uses_generic_assemble::Matrix{Bool}
+    _mat_uses_generic_stress::Matrix{Bool}
 
     linear_cells::Vector{Int}
     nonlinear_cells::Vector{Int}
@@ -50,7 +53,7 @@ struct GenericMaterialAssembler{AH,ST}
 
     # Task-owned computation workspaces. A spawned OhMyThreads task receives one
     # workspace for the full batch, independent of the OS thread it runs on.
-    _workspaces::Vector{AssemblyWorkspace}
+    _workspaces::Vector{AssemblyWorkspace{V}}
 
     # Per-cell result caches for two-phase assembly (indexed by owned_nonlinear_cells position)
     _cell_ke::Vector{Matrix{Float64}}
@@ -86,16 +89,18 @@ function _default_workspace_count()
     return Threads.nthreads(:default)
 end
 
-function _create_workspace(dh, ah, quadrature_orders, sdh_ndofs)
+function _create_workspace(dh, ah, materials, quadrature_orders, sdh_ndofs)
     n_sdh = length(dh.subdofhandlers)
-    kes = [zeros(ndofs, ndofs) for ndofs in sdh_ndofs]
-    res = [zeros(ndofs) for ndofs in sdh_ndofs]
+    V = Ferrite.get_coordinate_type(dh.grid)
+    ues = [zeros(Float64, ndofs) for ndofs in sdh_ndofs]
+    coords = [Vector{V}(undef, length(dh.grid.cells[first(dh.subdofhandlers[si].cellset)].nodes)) for si in 1:n_sdh]
     cvs = Any[cell_values_for_sdh(dh, si, quadrature_orders[si]) for si in 1:n_sdh]
     avs = Any[create_alpha_values(ah, cv) for cv in cvs]
-    return AssemblyWorkspace(kes, res, cvs, avs)
+    mat_caches = Any[allocate_material_cache(mat) for mat in materials]
+    return AssemblyWorkspace{V}(ues, coords, cvs, avs, mat_caches)
 end
 
-function _take_task_workspace!(counter::Threads.Atomic{Int}, workspaces::Vector{AssemblyWorkspace})
+function _take_task_workspace!(counter::Threads.Atomic{Int}, workspaces::Vector{AssemblyWorkspace{V}}) where {V}
     workspace_id = Threads.atomic_add!(counter, 1) + 1
     if workspace_id > length(workspaces)
         error("OhMyThreads spawned more assembly tasks ($workspace_id) than preallocated workspaces ($(length(workspaces))). This would make workspace ownership ambiguous.")
@@ -103,7 +108,7 @@ function _take_task_workspace!(counter::Threads.Atomic{Int}, workspaces::Vector{
     return workspaces[workspace_id]
 end
 
-function create_assembler(mps::Dict{String,<:AbstractMaterial}, dh::DofHandler, ah, ch::ConstraintHandler, quadrature_order, thickness=1.0)
+function create_assembler(mps::AbstractDict{<:AbstractString,<:AbstractMaterial}, dh::DofHandler, ah, ch::ConstraintHandler, quadrature_order, thickness=1.0)
     return create_assembler(mps, dh, ch; ah=ah, quadrature_order=quadrature_order, thickness=thickness)
 end
 
@@ -115,18 +120,11 @@ end
     _reinit_alpha_values!(av, cid::Int)
 
 Reinitialize the per-cell alpha-values object `av` for cell `cid`, or return `nothing` when `av === nothing`.
-Throws `ArgumentError` when `av` does not implement `Ferrite.reinit!(av, cellid::Int)`.
-
-`_reinit_alpha_values!` runs once per owned cell in the stiffness and stress hot loops, `_stiffness_sdh_batch!` and `_stress_sdh_batch!`.
-It is marked `@inline` so the `applicable`/`reinit!` call resolves at the call site.
 """
 @inline function _reinit_alpha_values!(av, cid::Int)
     av === nothing && return nothing
-    if applicable(reinit!, av, cid)
-        reinit!(av, cid)
-        return nothing
-    end
-    throw(ArgumentError("Alpha values object $(typeof(av)) must implement Ferrite.reinit!(av, cellid::Int)"))
+    reinit!(av, cid)
+    return nothing
 end
 
 function _linear_cell_flag(mat::AbstractMaterial)
@@ -139,6 +137,11 @@ function _linear_cell_flag(mat::AbstractMaterial)
             "which is only valid for a displacement-independent tangent."))
     end
     return true
+end
+
+function _available_cellset_names(names)
+    isempty(names) && return "none are defined on this grid"
+    return "available: " * join(sort!(collect(String.(names))), ", ")
 end
 
 """
@@ -195,10 +198,16 @@ These forward to the keyword form.
 
 See [`GenericMaterialAssembler`](@ref) for the full list of fields.
 """
-function create_assembler(mps::Dict{String,<:AbstractMaterial}, dh::DofHandler, ch::ConstraintHandler; ah=nothing, quadrature_order=nothing, thickness=1.0)
+function create_assembler(mps::AbstractDict{<:AbstractString,<:AbstractMaterial}, dh::DofHandler, ch::ConstraintHandler; ah=nothing, quadrature_order=nothing, thickness=1.0)
+    normalized = Dict{String,AbstractMaterial}()
+    for (k, v) in mps
+        sk = String(k)
+        haskey(normalized, sk) && throw(ArgumentError("Duplicate cellset key \"$sk\" in material dictionary"))
+        normalized[sk] = v
+    end
     # Sorted: material indices must match across MPI ranks
-    setnames = sort!(collect(keys(mps)))
-    materials = AbstractMaterial[mps[name] for name in setnames]
+    setnames = sort!(collect(keys(normalized)))
+    materials = AbstractMaterial[normalized[name] for name in setnames]
     valid_cells = Set(get_cells(dh))
 
     linear_cells = Int[]
@@ -207,6 +216,8 @@ function create_assembler(mps::Dict{String,<:AbstractMaterial}, dh::DofHandler, 
     cell_to_mat_idx = zeros(Int, getncells(dh.grid))
 
     for (mat_idx, name) in enumerate(setnames)
+        haskey(dh.grid.cellsets, name) || throw(ArgumentError(
+            "cellset \"$name\" not found in grid ($(_available_cellset_names(keys(dh.grid.cellsets))))"))
         mat = materials[mat_idx]
         isptr = _linear_cell_flag(mat)
 
@@ -265,19 +276,30 @@ function create_assembler(mat::AbstractMaterial, dh::DofHandler, ch::ConstraintH
 end
 
 function _init_generic_assembler(materials, cell_to_mat_idx, linear_cells, nonlinear_cells, dh, ah, ch, quadrature_order=nothing, thickness=1.0)
+    isfinite(thickness) && thickness > 0 || throw(ArgumentError("thickness must be positive and finite, got $thickness"))
+    thickness_f = Float64(thickness)
+
     n_sdh = length(dh.subdofhandlers)
+    n_sdh > 0 || throw(ArgumentError("DofHandler has no SubDofHandlers"))
+    for (si, sdh) in enumerate(dh.subdofhandlers)
+        isempty(sdh.cellset) && throw(ArgumentError("SubDofHandler $si has an empty cellset"))
+    end
+
+    sdim = Ferrite.getspatialdim(dh.grid)
+    sdim in (2, 3) || throw(ArgumentError("GenericMaterialAssembler supports 2D and 3D grids, got spatial dimension $sdim"))
 
     # Handle quadrature orders (Int, Vector{Int}, or nothing for auto-detect)
     quadrature_orders = if quadrature_order isa Int
         fill(quadrature_order, n_sdh)
     elseif quadrature_order isa Vector{Int}
         length(quadrature_order) == n_sdh || throw(ArgumentError("quadrature_order has $(length(quadrature_order)) entries but the DofHandler has $n_sdh SubDofHandlers"))
-        quadrature_order
+        copy(quadrature_order)
     elseif isnothing(quadrature_order)
         [get_default_quadrature_order_for_sdh(dh, si) for si in 1:n_sdh]
     else
-        error("quadrature_order must be Int, Vector{Int}, or nothing")
+        throw(ArgumentError("quadrature_order must be Int, Vector{Int}, or nothing"))
     end
+    all(>(0), quadrature_orders) || throw(ArgumentError("quadrature_order entries must be positive, got $quadrature_orders"))
 
     # With every cell nonlinear, K_linear stays all-zero and only its dimensions
     # are used, so the sparsity pattern is skipped.
@@ -301,42 +323,59 @@ function _init_generic_assembler(materials, cell_to_mat_idx, linear_cells, nonli
             _sdh_cell_to_sdh[cid] = si
         end
         cv = cell_values_for_sdh(dh, si, quadrature_orders[si])
+        av = create_alpha_values(ah, cv)
+        if av !== nothing && !hasmethod(reinit!, Tuple{typeof(av),Int})
+            throw(ArgumentError("Alpha values object $(typeof(av)) must implement Ferrite.reinit!(av, cellid::Int)"))
+        end
         push!(_sdh_cvs, cv)
-        push!(_sdh_avs, create_alpha_values(ah, cv))
+        push!(_sdh_avs, av)
         push!(_sdh_nqp, getnquadpoints(cv))
         push!(_sdh_ndofs, ndofs_per_cell(dh, first(sdh.cellset)))
     end
+
+    _mpi_flag_buffer = zeros(Int, 1)
 
     # Pre-assemble Linear Part
     assembler = start_assemble(K_linear)
     owned_linear_cells = filter(cid -> (mod(cid - 1, nranks) == rank), linear_cells)
 
-    if !isempty(owned_linear_cells)
-        owned_linear_by_sdh = [Int[] for _ in 1:n_sdh]
-        for cid in owned_linear_cells
-            push!(owned_linear_by_sdh[_sdh_cell_to_sdh[cid]], cid)
-        end
+    linear_err = nothing
+    try
+        if !isempty(owned_linear_cells)
+            owned_linear_by_sdh = [Int[] for _ in 1:n_sdh]
+            for cid in owned_linear_cells
+                push!(owned_linear_by_sdh[_sdh_cell_to_sdh[cid]], cid)
+            end
 
-        for si in 1:n_sdh
-            owned_linear_sdh = owned_linear_by_sdh[si]
-            isempty(owned_linear_sdh) && continue
+            for si in 1:n_sdh
+                owned_linear_sdh = owned_linear_by_sdh[si]
+                isempty(owned_linear_sdh) && continue
 
-            cv = _sdh_cvs[si]
-            av = _sdh_avs[si]
-
-            for cell in CellIterator(dh, owned_linear_sdh)
-                cid = cellid(cell)
-
-                reinit!(cv, cell)
-                _reinit_alpha_values!(av, cid)
-
+                cv = _sdh_cvs[si]
+                av = _sdh_avs[si]
                 ke = zeros(_sdh_ndofs[si], _sdh_ndofs[si])
-                mat = materials[cell_to_mat_idx[cid]]
-                _assemble_element!(ke, nothing, NoState(), mat, cv, av, nothing, 0.0)
-                ke .*= thickness
-                assemble!(assembler, celldofs(cell), ke)
+
+                for cell in CellIterator(dh, owned_linear_sdh)
+                    cid = cellid(cell)
+
+                    reinit!(cv, cell)
+                    _reinit_alpha_values!(av, cid)
+                    fill!(ke, 0.0)
+
+                    mat = materials[cell_to_mat_idx[cid]]
+                    _assemble_element!(ke, nothing, NoState(), mat, cv, av, nothing, 0.0)
+                    thickness_f != 1.0 && (ke .*= thickness_f)
+                    assemble!(assembler, celldofs(cell), ke)
+                end
             end
         end
+    catch err
+        nranks == 1 && rethrow()
+        linear_err = err
+    end
+    if nranks > 1 && mpi_any!(_mpi_flag_buffer, linear_err !== nothing)
+        linear_err === nothing && error("unrecoverable error occurred on another MPI rank during linear preassembly")
+        throw(linear_err)
     end
     !isempty(linear_cells) && mpi_allreduce!(K_linear.nzval)
 
@@ -359,10 +398,22 @@ function _init_generic_assembler(materials, cell_to_mat_idx, linear_cells, nonli
         states[cid] = AbstractMaterialState[create_state(mat) for _ in 1:n_qp]
     end
 
+    n_mats = length(materials)
+    _mat_uses_generic_assemble = Matrix{Bool}(undef, n_sdh, n_mats)
+    _mat_uses_generic_stress = Matrix{Bool}(undef, n_sdh, n_mats)
+    sample_states = [is_linear(mat) ? NoState() : create_state(mat) for mat in materials]
+    for si in 1:n_sdh, mi in 1:n_mats
+        mat = materials[mi]
+        cv = _sdh_cvs[si]
+        av = _sdh_avs[si]
+        _mat_uses_generic_assemble[si, mi] = _assemble_dispatch_is_generic(mat, cv, av)
+        _mat_uses_generic_stress[si, mi] = _stress_dispatch_is_generic(mat, cv, av, sample_states[mi])
+    end
+
     _cell_dofs = [celldofs(dh, cid) for cid in owned_nonlinear_cells]
 
     nworkspaces = max(_default_workspace_count(), 1)
-    _workspaces = [_create_workspace(dh, ah, quadrature_orders, _sdh_ndofs) for _ in 1:nworkspaces]
+    _workspaces = [_create_workspace(dh, ah, materials, quadrature_orders, _sdh_ndofs) for _ in 1:nworkspaces]
 
     all_cells = sort!(collect(get_cells(dh)))
 
@@ -375,7 +426,6 @@ function _init_generic_assembler(materials, cell_to_mat_idx, linear_cells, nonli
         push!(_sdh_owned_all[si], idx)
     end
 
-    sdim = Ferrite.getspatialdim(dh.grid)
     ST = sdim == 2 ? Tensor{2,2,Float64,4} : Tensor{2,3,Float64,9}
     num_components = sdim == 2 ? 4 : 9
 
@@ -383,24 +433,26 @@ function _init_generic_assembler(materials, cell_to_mat_idx, linear_cells, nonli
     _stresses_cache = zeros(ST, max_nqp, getncells(dh.grid))
     # Only `compute_stresses` under MPI reads this; sizing it eagerly would double the stress cache on every serial run; resizes on demand
     _stresses_mpi_buffer = zeros(Float64, nranks > 1 ? length(_stresses_cache) * num_components : 0)
-    _mpi_flag_buffer = zeros(Int, 1)
 
     _cell_ke = Matrix{Float64}[]
     _cell_re = Vector{Float64}[]
-    for (idx, cid) in enumerate(owned_nonlinear_cells)
+    for cid in owned_nonlinear_cells
         si = _sdh_cell_to_sdh[cid]
         push!(_cell_ke, zeros(_sdh_ndofs[si], _sdh_ndofs[si]))
         push!(_cell_re, zeros(_sdh_ndofs[si]))
     end
 
-    return GenericMaterialAssembler{typeof(ah),ST}(
+    V = Ferrite.get_coordinate_type(dh.grid)
+
+    return GenericMaterialAssembler{typeof(ah),ST,V}(
         K_linear, K_tangent, r,
         materials, cell_to_mat_idx,
+        _mat_uses_generic_assemble, _mat_uses_generic_stress,
         linear_cells, nonlinear_cells, owned_nonlinear_cells,
         states,
         dh, ah, ch,
         quadrature_orders,
-        thickness,
+        thickness_f,
         _sdh_cell_to_sdh, _sdh_cvs, _sdh_avs, _sdh_nqp, _sdh_ndofs, _sdh_owned_nonlinear, _sdh_owned_all,
         _cell_dofs,
         _workspaces,
@@ -465,6 +517,12 @@ function _finish_stiffness_collective!(fem::GenericMaterialAssembler, u::Abstrac
     return fem.K_tangent, fem.r
 end
 
+@inline function _validate_displacement(fem::GenericMaterialAssembler, u::AbstractVector)
+    length(u) == length(fem.r) || throw(DimensionMismatch(
+        "displacement vector has length $(length(u)), expected $(length(fem.r))"))
+    return nothing
+end
+
 """
     stiffness_matrix(assembler, u; dt=0.0)
 
@@ -491,8 +549,10 @@ Use [`try_stiffness_matrix`](@ref) when the outer solver should recover from loc
 `K` and `r` are the assembler's reusable buffers and are overwritten by the next assembly call.
 `copy` them to keep a previous tangent or residual.
 """
-function stiffness_matrix(fem::GenericMaterialAssembler, u::AbstractVector; dt=0.0)
-    _run_local_phase!(fem, _assemble_stiffness_local!, false, u, dt)
+function stiffness_matrix(fem::GenericMaterialAssembler, u::AbstractVector; dt::Real=0.0)
+    _validate_displacement(fem, u)
+    dt_f = Float64(dt)
+    _run_local_phase!(fem, _assemble_stiffness_local!, false, u, dt_f)
     return _finish_stiffness_collective!(fem, u)
 end
 
@@ -552,8 +612,10 @@ In MPI runs, unrecoverable local errors are made collective before they are thro
 Recoverable failure flags are also reduced across `MPI.COMM_WORLD` before the global tangent and residual reductions.
 If one rank fails recoverably, every rank receives `converged = false`, and ranks without the original exception receive [`RemoteAssemblyFailure`](@ref) as `error`.
 """
-function try_stiffness_matrix(fem::GenericMaterialAssembler, u::AbstractVector; dt=0.0)
-    err = _run_local_phase!(fem, _assemble_stiffness_local!, true, u, dt)
+function try_stiffness_matrix(fem::GenericMaterialAssembler, u::AbstractVector; dt::Real=0.0)
+    _validate_displacement(fem, u)
+    dt_f = Float64(dt)
+    err = _run_local_phase!(fem, _assemble_stiffness_local!, true, u, dt_f)
     err === nothing || return (converged=false, K=nothing, r=nothing, error=err)
 
     K, r = _finish_stiffness_collective!(fem, u)
@@ -576,6 +638,8 @@ function _all_failures_are_recoverable(err, first_failure)
             return _all_failures_are_recoverable(err.task.result, first_failure)
         end
         return false
+    elseif err isa CapturedException
+        return _all_failures_are_recoverable(err.ex, first_failure)
     elseif err isa CompositeException
         isempty(err.exceptions) && return false
         all_recoverable = true
@@ -591,12 +655,32 @@ function _all_failures_are_recoverable(err, first_failure)
     end
 end
 
+@inline function _fill_cell_dofs!(ue::Vector{Float64}, u::AbstractVector, dofs::Vector{Int})
+    @inbounds for k in eachindex(ue, dofs)
+        ue[k] = u[dofs[k]]
+    end
+    return ue
+end
+
+# Per-cell function barrier
+function _assemble_cell!(ke, re, cell_state, mat::M, cv::CV, av::AV, ue, dt::Float64, cache::C, use_generic::Bool) where {M,CV,AV,C}
+    if use_generic
+        return _generic_element!(kinematics(mat), ke, re, cell_state, _state_witness(cell_state), mat, cv, av, ue, dt, cache)
+    else
+        return _assemble_element!(ke, re, cell_state, mat, cv, av, ue, dt)
+    end
+end
+
 # Function barrier for stiffness assembly
-function _stiffness_sdh_batch!(fem, si, indices, u, dt, cv_ref::CV, av_ref::AV) where {CV,AV}
+function _stiffness_sdh_batch!(fem, si, indices, u, dt::Float64, cv_ref::CV, av_ref::AV) where {CV,AV}
     grid = fem.dh.grid
     workspaces = fem._workspaces
     n_tasks = min(length(workspaces), length(indices))
     workspace_counter = Threads.Atomic{Int}(0)
+    cell_dofs = fem._cell_dofs
+    cell_kes = fem._cell_ke
+    cell_res = fem._cell_re
+    thickness = fem.thickness
 
     OhMyThreads.@tasks for idx in indices
         @set begin
@@ -607,31 +691,35 @@ function _stiffness_sdh_batch!(fem, si, indices, u, dt, cv_ref::CV, av_ref::AV) 
         # the OS thread running the task, so task migration cannot alias buffers.
         @local workspace = _take_task_workspace!(workspace_counter, workspaces)
         cid = fem.owned_nonlinear_cells[idx]
-        mat = fem.materials[fem.cell_to_mat_idx[cid]]
+        mat_idx = fem.cell_to_mat_idx[cid]
+        mat = fem.materials[mat_idx]
+        cache = workspace.mat_caches[mat_idx]
+        use_generic = fem._mat_uses_generic_assemble[si, mat_idx]
 
-        ke = workspace.kes[si]
-        re = workspace.res[si]
+        ke = cell_kes[idx]
+        re = cell_res[idx]
+        ue = workspace.ues[si]
+        coords = workspace.coords[si]
 
         # Zero-cost type assertion inside loop
         cv = workspace.cvs[si]::CV
         av = workspace.avs[si]::AV
 
-        reinit!(cv, getcoordinates(grid, cid))
+        getcoordinates!(coords, grid, cid)
+        reinit!(cv, coords)
         _reinit_alpha_values!(av, cid)
-        fill!(ke, 0)
-        fill!(re, 0)
+        fill!(ke, 0.0)
+        fill!(re, 0.0)
 
-        celldofs_vals = u[fem._cell_dofs[idx]]
+        _fill_cell_dofs!(ue, u, cell_dofs[idx])
         cell_state = fem.states[cid]
 
-        _assemble_element!(ke, re, cell_state, mat, cv, av, celldofs_vals, dt)
+        _assemble_cell!(ke, re, cell_state, mat, cv, av, ue, dt, cache, use_generic)
 
-        if fem.thickness != 1.0
-            ke .*= fem.thickness
-            re .*= fem.thickness
+        if thickness != 1.0
+            ke .*= thickness
+            re .*= thickness
         end
-        copyto!(fem._cell_ke[idx], ke)
-        copyto!(fem._cell_re[idx], re)
     end
     return nothing
 end
@@ -650,7 +738,7 @@ Inside a Newton solve, call `stiffness_matrix` directly and ignore the matrix in
 The returned vector is the assembler's reusable residual buffer and is overwritten by the next assembly call.
 `copy` it to keep a previous residual.
 """
-function compute_forces(fem::GenericMaterialAssembler, u::AbstractVector; dt=0.0)
+function compute_forces(fem::GenericMaterialAssembler, u::AbstractVector; dt::Real=0.0)
     _, f_int = stiffness_matrix(fem, u; dt=dt)
     return f_int
 end
@@ -680,8 +768,10 @@ When `MPI.COMM_WORLD` has more than one process the per-rank results are summed 
 It is therefore a collective call that every rank must reach.
 A local failure on one rank is made collective before it propagates, so peer ranks throw instead of blocking in the reduction.
 """
-function compute_stresses(fem::GenericMaterialAssembler, u::AbstractVector; dt=0.0)
-    _run_local_phase!(fem, _compute_stresses_local!, false, u, dt)
+function compute_stresses(fem::GenericMaterialAssembler, u::AbstractVector; dt::Real=0.0)
+    _validate_displacement(fem, u)
+    dt_f = Float64(dt)
+    _run_local_phase!(fem, _compute_stresses_local!, false, u, dt_f)
 
     stresses = fem._stresses_cache
     nranks = mpi_size()
@@ -698,7 +788,7 @@ function compute_stresses(fem::GenericMaterialAssembler, u::AbstractVector; dt=0
     return stresses
 end
 
-function _compute_stresses_local!(fem::GenericMaterialAssembler, u::AbstractVector, dt)
+function _compute_stresses_local!(fem::GenericMaterialAssembler, u::AbstractVector, dt::Float64)
     stresses = fem._stresses_cache
     fill!(stresses, zero(eltype(stresses)))
 
@@ -714,14 +804,34 @@ function _compute_stresses_local!(fem::GenericMaterialAssembler, u::AbstractVect
     return nothing
 end
 
+# Per-cell function barrier
+function _compute_cell_stresses!(stresses, cid::Int, nqp::Int, mat::M, cv::CV, av::AV, ue, cell_state, witness::W, dt::Float64, cache::C, use_generic::Bool) where {M,CV,AV,W,C}
+    if use_generic
+        kin = kinematics(mat)
+        @inbounds for qp in 1:nqp
+            α = alpha_value(av, qp)
+            qp_state = _qp_state(cell_state, qp, W)
+            stresses[qp, cid] = α * _generic_stress_qp(kin, mat, cv, av, qp, ue, qp_state, dt, cache)
+        end
+    else
+        @inbounds for qp in 1:nqp
+            α = alpha_value(av, qp)
+            qp_state = _qp_state(cell_state, qp, W)
+            stresses[qp, cid] = α * _compute_stress_qp(mat, cv, av, qp, ue, qp_state, dt)
+        end
+    end
+    return nothing
+end
+
 # Function barrier for stress computation
-function _stress_sdh_batch!(fem, si, indices, u, dt, cv_ref::CV, av_ref::AV) where {CV,AV}
+function _stress_sdh_batch!(fem, si, indices, u, dt::Float64, cv_ref::CV, av_ref::AV) where {CV,AV}
     grid = fem.dh.grid
     nqp = fem._sdh_nqp[si]
     stresses = fem._stresses_cache
     workspaces = fem._workspaces
     n_tasks = min(length(workspaces), length(indices))
     workspace_counter = Threads.Atomic{Int}(0)
+    owned_all_dofs = fem._owned_all_dofs
 
     OhMyThreads.@tasks for idx in indices
         @set begin
@@ -735,24 +845,32 @@ function _stress_sdh_batch!(fem, si, indices, u, dt, cv_ref::CV, av_ref::AV) whe
         mat_idx = fem.cell_to_mat_idx[cid]
         if mat_idx != 0
             mat = fem.materials[mat_idx]
+            cache = workspace.mat_caches[mat_idx]
+            use_generic = fem._mat_uses_generic_stress[si, mat_idx]
             cv = workspace.cvs[si]::CV
             av = workspace.avs[si]::AV
+            ue = workspace.ues[si]
+            coords = workspace.coords[si]
 
-            reinit!(cv, getcoordinates(grid, cid))
+            getcoordinates!(coords, grid, cid)
+            reinit!(cv, coords)
             _reinit_alpha_values!(av, cid)
 
-            celldofs_vals = u[fem._owned_all_dofs[idx]]
+            _fill_cell_dofs!(ue, u, owned_all_dofs[idx])
             cell_state = isassigned(fem.states, cid) ? fem.states[cid] : nothing
-            cell_num = cid
+            witness = cell_state === nothing ? NoState() : _state_witness(cell_state)
 
-            for qp in 1:nqp
-                α = alpha_value(av, qp)
-                qp_state = isnothing(cell_state) ? nothing : cell_state[qp]
-                σ = _compute_stress_qp(mat, cv, av, qp, celldofs_vals, qp_state, dt)
-                stresses[qp, cell_num] = α * σ
-            end
+            _compute_cell_stresses!(stresses, cid, nqp, mat, cv, av, ue, cell_state, witness, dt, cache, use_generic)
         end
     end
+end
+
+function _apply_cell_states!(f::F, cell_states::Vector{AbstractMaterialState}, witness::W) where {F,W}
+    @inbounds for qp in eachindex(cell_states)
+        res = f(cell_states[qp]::W)
+        res isa AbstractMaterialState && (cell_states[qp] = res)
+    end
+    return nothing
 end
 
 """
@@ -776,12 +894,7 @@ function update_states!(fem::GenericMaterialAssembler)
     Threads.@threads for cid in fem.owned_nonlinear_cells
         if isassigned(fem.states, cid)
             cell_states = fem.states[cid]
-            for qp in eachindex(cell_states)
-                updated = update_state!(cell_states[qp])
-                if updated isa AbstractMaterialState
-                    cell_states[qp] = updated
-                end
-            end
+            _apply_cell_states!(update_state!, cell_states, _state_witness(cell_states))
         end
     end
 end
@@ -804,12 +917,7 @@ function revert_states!(fem::GenericMaterialAssembler)
     Threads.@threads for cid in fem.owned_nonlinear_cells
         if isassigned(fem.states, cid)
             cell_states = fem.states[cid]
-            for qp in eachindex(cell_states)
-                reverted = revert_state!(cell_states[qp])
-                if reverted isa AbstractMaterialState
-                    cell_states[qp] = reverted
-                end
-            end
+            _apply_cell_states!(revert_state!, cell_states, _state_witness(cell_states))
         end
     end
 end

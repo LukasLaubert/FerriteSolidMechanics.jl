@@ -68,4 +68,37 @@ end
     @test_throws ArgumentError reject_step!(TimeStepController(), Inf)
     @test_throws ArgumentError accept_step!(TimeStepController(), NaN)
     @test_throws ArgumentError reject_step!(TimeStepController(), -1.0)
+
+    # Underflow to 0.0 with dt_min=NaN throws TimeStepControllerExhausted instead of returning 0.0
+    c_underflow = TimeStepController(; shrink=0.5)
+    err_underflow = try
+        reject_step!(c_underflow, nextfloat(0.0))
+        nothing
+    catch e
+        e
+    end
+    @test err_underflow isa TimeStepControllerExhausted
+    @test err_underflow.reason === :dt_underflow
+    @test err_underflow.rejections == 1
+    @test c_underflow.rejections == 0
+
+    # Overflow with dt_max=NaN clamps to floatmax instead of Inf
+    c_overflow = TimeStepController(; grow=2.0)
+    @test accept_step!(c_overflow, floatmax(Float64)) == floatmax(Float64)
+
+    # Exhaustion rejection count is consistent across :dt_min and :max_rejections
+    err_min = try
+        reject_step!(TimeStepController(; dt_min=0.5), 0.5)
+        nothing
+    catch e
+        e
+    end
+    @test err_min isa TimeStepControllerExhausted && err_min.rejections == 1
+
+    # Config fields are const
+    @test_throws ErrorException (c_underflow.shrink = 0.25)
+    @test_throws ErrorException (c_underflow.grow = 3.0)
+    @test_throws ErrorException (c_underflow.dt_min = 0.1)
+    @test_throws ErrorException (c_underflow.dt_max = 1.0)
+    @test_throws ErrorException (c_underflow.max_rejections = 5)
 end

@@ -467,3 +467,147 @@ end
                                           PlaneStrain{NeoHooke},Any,Any,Vector{Float64},Float64})
     @test kinematics(PlaneStrain(zhao_at)) isa FiniteStrain
 end
+
+# Synthetic finite-strain model whose undamped step from F33=1 under large tension overshoots F33 <= 0
+# P33(F33) = log(F33) + 2.0 (root at exp(-2.0) ≈ 0.1353; at F33=1, dP33=1, step = -2.0 -> F33_next = -1.0 <= 0)
+struct LogBarrierPlaneStressMaterial <: AbstractMaterial end
+FerriteSolidMechanics.kinematics(::LogBarrierPlaneStressMaterial) = FiniteStrain()
+function FerriteSolidMechanics.material_response(::LogBarrierPlaneStressMaterial, F::Tensor{2,3,T}, state, dt, cache=nothing) where {T}
+    F33 = F[3, 3]
+    F33 > 0 || throw(DomainError(F33, "F33 must stay positive"))
+    P = Tensor{2,3,T}((i, j) -> (i == 3 && j == 3) ? (log(F33) + T(2)) : (i == j ? F[i, j] - one(T) : zero(T)))
+    dP = Tensor{4,3,T}((i, j, k, l) -> (i == 3 && j == 3 && k == 3 && l == 3) ? inv(F33) : ((i == k && j == l) ? one(T) : zero(T)))
+    return P, dP, state
+end
+
+# Synthetic model with no positive root: P33 = F33 + 5.0 (step from F33=1 overshoots to -4.0)
+struct NoPositiveRootPlaneStressMaterial <: AbstractMaterial end
+FerriteSolidMechanics.kinematics(::NoPositiveRootPlaneStressMaterial) = FiniteStrain()
+function FerriteSolidMechanics.material_response(::NoPositiveRootPlaneStressMaterial, F::Tensor{2,3,T}, state, dt, cache=nothing) where {T}
+    P = Tensor{2,3,T}((i, j) -> (i == 3 && j == 3) ? (F[3, 3] + T(5)) : zero(T))
+    dP = one(Tensor{4,3,T})
+    return P, dP, state
+end
+
+# Non-finite residual models
+struct NaNFiniteStrainMaterial <: AbstractMaterial end
+FerriteSolidMechanics.kinematics(::NaNFiniteStrainMaterial) = FiniteStrain()
+FerriteSolidMechanics.material_response(::NaNFiniteStrainMaterial, F::Tensor{2,3,T}, state, dt, cache=nothing) where {T} =
+    (Tensor{2,3,T}((i, j) -> T(NaN)), one(Tensor{4,3,T}), state)
+
+struct NaNSmallStrainMaterial <: AbstractMaterial end
+FerriteSolidMechanics.kinematics(::NaNSmallStrainMaterial) = SmallStrain()
+FerriteSolidMechanics.material_response(::NaNSmallStrainMaterial, ε::SymmetricTensor{2,3,T}, state, dt, cache=nothing) where {T} =
+    (SymmetricTensor{2,3,T}((i, j) -> T(NaN)), one(SymmetricTensor{4,3,T}), state)
+
+# Form-1 in-place trial-mutating material to verify compute_stresses never overwrites trial state
+mutable struct Form1TrialState <: AbstractMaterialState
+    current::Float64
+    previous::Float64
+end
+struct Form1MutatingMaterial <: AbstractMaterial end
+FerriteSolidMechanics.kinematics(::Form1MutatingMaterial) = SmallStrain()
+FerriteSolidMechanics.create_state(::Form1MutatingMaterial) = Form1TrialState(0.0, 0.0)
+FerriteSolidMechanics.update_state!(s::Form1TrialState) = (s.previous = s.current; nothing)
+FerriteSolidMechanics.revert_state!(s::Form1TrialState) = (s.current = s.previous; nothing)
+function FerriteSolidMechanics.material_response(::Form1MutatingMaterial, ε::SymmetricTensor{2,3}, state::Form1TrialState, dt, cache=nothing)
+    state.current = state.previous + dt + tr(ε)
+    return 100.0 * ε, 100.0 * one(SymmetricTensor{4,3}), state
+end
+
+@testset "PlaneStress robustness, NoState, and stress postprocessing fixes" begin
+    @test_throws ArgumentError PlaneStress(Hooke(1.0, 0.3); tol=Inf)
+    @test_throws ArgumentError PlaneStress(Hooke(1.0, 0.3); tol=NaN)
+    @test_throws ArgumentError FerriteSolidMechanics.ZeroOutOfPlaneStress(Inf, 10)
+    @test_throws ArgumentError FerriteSolidMechanics.ZeroOutOfPlaneStress(1e-8, 0)
+
+    # Damped F33 step avoids DomainError and recovers / converges
+    F2D = one(Tensor{2,2}) + 0.05 * Tensor{2,2}((1.0, 0.2, -0.1, 0.3))
+    ps_log = PlaneStress(LogBarrierPlaneStressMaterial(); maxiter=40)
+    st_log = create_state(ps_log)
+    P_log, dP_log, _ = material_response(ps_log, F2D, st_log, 0.0)
+    @test st_log.out33_current ≈ exp(-2.0) atol=1e-10
+    @test all(isfinite, P_log.data) && all(isfinite, dP_log.data)
+
+    # No positive root throws PlaneStressConvergenceError (recoverable via try_stiffness_matrix)
+    grid = generate_grid(Quadrilateral, (1, 1))
+    dh = DofHandler(grid); add!(dh, :u, Lagrange{RefQuadrilateral,1}()^2); close!(dh)
+    ch = ConstraintHandler(dh); close!(ch)
+    u = zeros(ndofs(dh))
+
+    res_noroots = try_stiffness_matrix(create_assembler(PlaneStress(NoPositiveRootPlaneStressMaterial(); maxiter=10), dh, ch), u)
+    @test !res_noroots.converged && res_noroots.error isa PlaneStressConvergenceError
+
+    res_nan_fs = try_stiffness_matrix(create_assembler(PlaneStress(NaNFiniteStrainMaterial()), dh, ch), u)
+    @test !res_nan_fs.converged && res_nan_fs.error isa PlaneStressConvergenceError
+    @test res_nan_fs.error.reason === :nonfinite_residual && res_nan_fs.error.iterations == 1
+
+    res_nan_ss = try_stiffness_matrix(create_assembler(PlaneStress(NaNSmallStrainMaterial()), dh, ch), u)
+    @test !res_nan_ss.converged && res_nan_ss.error isa PlaneStressConvergenceError
+    @test res_nan_ss.error.reason === :nonfinite_residual && res_nan_ss.error.iterations == 1
+
+    # Finite-strain PlaneStress works directly with NoState()
+    nh = NeoHooke(100.0, 0.3)
+    P_ns, dP_ns, ret_ns = material_response(PlaneStress(nh), F2D, NoState(), 0.0)
+    @test ret_ns === NoState()
+    st_ref = create_state(PlaneStress(nh))
+    P_ref, dP_ref, _ = material_response(PlaneStress(nh), F2D, st_ref, 0.0)
+    @test P_ns ≈ P_ref && dP_ns ≈ dP_ref
+
+    # Cold compute_qp_stress & post-revert compute_stresses solve F33 for σ33 = 0 (not plane strain!)
+    cv = CellValues(QuadratureRule{RefQuadrilateral}(2), Lagrange{RefQuadrilateral,1}()^2)
+    reinit!(cv, getcoordinates(grid, 1))
+    u_stretch = [0.0, 0.0, 0.2, 0.0, 0.2, 0.0, 0.0, 0.0]
+    σ_cold = compute_qp_stress(PlaneStress(nh), cv, 1, u_stretch, create_state(PlaneStress(nh)))
+    σ_nostate = compute_qp_stress(PlaneStress(nh), cv, 1, u_stretch, NoState())
+    σ_ps_ref = compute_qp_stress(PlaneStrain(nh), cv, 1, u_stretch, NoState())
+    fem_ps = create_assembler(PlaneStress(nh), dh, ch; quadrature_order=2)
+    σ_fem_cold = compute_stresses(fem_ps, u_stretch)[1, 1]
+    @test σ_cold ≈ σ_nostate
+    @test σ_cold ≈ σ_fem_cold
+    @test !(σ_cold ≈ σ_ps_ref) # plane stress differs from plane strain!
+
+    # Direct material_stress on AbstractHyperelastic and Reduced wrappers works without Hessian
+    F3 = one(Tensor{2,3}) + 0.05 * Tensor{2,3}((1.0, 0.2, 0.0, 0.1, 0.4, 0.0, 0.0, 0.0, -0.2))
+    @test material_stress(nh, F3, NoState(), 0.0) ≈ (F3 ⋅ FerriteSolidMechanics._second_piola(tdot(F3), nh) ⋅ F3') / det(F3)
+    σ_ms_pstrain = material_stress(PlaneStrain(nh), F2D, NoState(), 0.0)
+    σ_ms_pstress = material_stress(PlaneStress(nh), F2D, NoState(), 0.0)
+    @test all(isfinite, σ_ms_pstrain.data) && all(isfinite, σ_ms_pstress.data) && !(σ_ms_pstrain ≈ σ_ms_pstress)
+
+    # Stateful PlaneStress/PlaneStrain stress output is dt-independent (no re-evolution of viscous state)
+    for mp in (
+        VEPD_Detrez2010(200.0, 0.3, 10.0, 5.0, 0.1, 1.0, 1.0, 1.0, 10.0, [10.0, 5.0], [0.5, 2.0]),
+        VEVP_MOAMMM(6, 80.0, 40.0, 0.25, 0.3, 2.0, 1.0, 40.0, 10.0, 5.0, 1.0, 45.0, 10.0, 5.0, 1.0, 1.0, 0.1, 0.01,
+                    fill(40.0, 8), [1e-4,1e-3,1e-2,1e-1,1.0,1e1,1e2,1e3], fill(15.0, 8), [1e-4,1e-3,1e-2,1e-1,1.0,1e1,1e2,1e3]),
+    )
+        for W in (PlaneStrain, PlaneStress)
+            fem_w = create_assembler(W(mp), dh, ch; quadrature_order=1)
+            stiffness_matrix(fem_w, u_stretch; dt=1.0)
+            update_states!(fem_w)
+            s0 = copy(compute_stresses(fem_w, u_stretch; dt=0.0))
+            s1 = copy(compute_stresses(fem_w, u_stretch; dt=1.0))
+            @test s1 ≈ s0 atol=1e-10 rtol=1e-10
+        end
+    end
+
+    # Form-1 in-place trial mutation: compute_stresses before update_states! must not corrupt trial state
+    for mat in (PlaneStrain(Form1MutatingMaterial()), PlaneStress(Form1MutatingMaterial()))
+        fem_f1 = create_assembler(mat, dh, ch; quadrature_order=1)
+        u_f1 = fill(0.01, ndofs(dh))
+        stiffness_matrix(fem_f1, u_f1; dt=2.5)
+        trial_before = mat isa PlaneStress ? fem_f1.states[1][1].inner.current : fem_f1.states[1][1].current
+        compute_stresses(fem_f1, u_f1)
+        trial_after = mat isa PlaneStress ? fem_f1.states[1][1].inner.current : fem_f1.states[1][1].current
+        @test trial_after == trial_before
+    end
+
+    grid3 = generate_grid(Hexahedron, (1, 1, 1))
+    dh3 = DofHandler(grid3); add!(dh3, :u, Lagrange{RefHexahedron,1}()^3); close!(dh3)
+    ch3 = ConstraintHandler(dh3); close!(ch3)
+    fem_f1_3d = create_assembler(Form1MutatingMaterial(), dh3, ch3; quadrature_order=1)
+    u_f1_3d = fill(0.01, ndofs(dh3))
+    stiffness_matrix(fem_f1_3d, u_f1_3d; dt=2.5)
+    trial_3d_before = fem_f1_3d.states[1][1].current
+    compute_stresses(fem_f1_3d, u_f1_3d)
+    @test fem_f1_3d.states[1][1].current == trial_3d_before
+end

@@ -11,7 +11,7 @@ using Serialization
 using LinearAlgebra
 
 const MUMPS_WORKER = joinpath(@__DIR__, "mumps_solve_worker.jl")
-const MUMPS_PROJECT = dirname(@__DIR__)
+const MUMPS_PROJECT = dirname(Base.active_project())
 
 function mpiexec_available()
     try
