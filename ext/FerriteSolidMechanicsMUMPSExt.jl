@@ -17,43 +17,74 @@ const _ICNTL14_SCHEDULE = (20, 60, 150, 400)
 
 function FerriteSolidMechanics.distributed_solve(K, residual, comm; verify_rtol::Real=1.0e-8,
                                             workspace_pct::Union{Integer,Nothing}=nothing)
+    comm == MPI.COMM_NULL && throw(ArgumentError("distributed_solve: comm must not be MPI.COMM_NULL"))
+    is_root = MPI.Comm_rank(comm) == 0
+    n = _validate_and_bcast_size(K, residual, comm, is_root)
+    fcomm = comm == MPI.COMM_WORLD ? MUMPS.DEFAULT_FORTRAN_COMMUNICATOR : MPI.API.MPI_Comm_c2f(comm.val)
+
     # An explicit percentage is a cap the caller chose, so it is used without retrying.
     workspace_pct === nothing ||
-        return _solve_once(K, residual, comm, workspace_pct, verify_rtol)
+        return _solve_once(K, residual, n, comm, fcomm, is_root, workspace_pct, verify_rtol)
     for workspace_pct in _ICNTL14_SCHEDULE[1:end-1]
         try
-            return _solve_once(K, residual, comm, workspace_pct, verify_rtol)
+            return _solve_once(K, residual, n, comm, fcomm, is_root, workspace_pct, verify_rtol)
         catch err
             # Only -9 is worth more room. Every rank raised it from the same reduced code,
             # so they all retry together and the next call stays collective.
             (err isa FerriteSolidMechanics.DistributedSolveError && err.infog1 == -9) || rethrow()
         end
     end
-    return _solve_once(K, residual, comm, last(_ICNTL14_SCHEDULE), verify_rtol)
+    return _solve_once(K, residual, n, comm, fcomm, is_root, last(_ICNTL14_SCHEDULE), verify_rtol)
 end
 
-function _solve_once(K, residual, comm, workspace_pct, verify_rtol)
+function _validate_and_bcast_size(K, residual, comm, is_root::Bool)
+    err_msg = ""
+    n = 0
+    if is_root
+        if K === nothing
+            err_msg = "distributed_solve: K must not be nothing on rank 0 of comm"
+        elseif residual === nothing
+            err_msg = "distributed_solve: residual must not be nothing on rank 0 of comm"
+        elseif size(K, 1) != size(K, 2)
+            err_msg = "distributed_solve: K must be square, got size $(size(K))"
+        elseif size(K, 1) != length(residual)
+            err_msg = "distributed_solve: size(K) = $(size(K)) does not match length(residual) = $(length(residual))"
+        elseif isempty(residual)
+            err_msg = "distributed_solve: system must be non-empty"
+        else
+            n = length(residual)
+        end
+    end
+    if MPI.Comm_size(comm) > 1
+        err_msg, n = MPI.bcast((err_msg, n), 0, comm)
+    end
+    isempty(err_msg) || throw(ArgumentError(err_msg))
+    return n
+end
+
+function _solve_once(K, residual, n::Int, comm, fcomm, is_root::Bool, workspace_pct, verify_rtol)
     icntl = MUMPS.default_icntl[:]
     icntl[3] = 0   # no global-info stream
     icntl[4] = 1   # errors only, no diagnostics
     icntl[14] = workspace_pct
-    m = MUMPS.Mumps{Float64}(MUMPS.mumps_unsymmetric, icntl, MUMPS.default_cntl64)
-    du = Vector{Float64}(undef, length(residual))
+    icntl[18] = 0  # centralized matrix input on rank 0 of comm
+    m = MUMPS.Mumps{Float64}(MUMPS.mumps_unsymmetric, icntl, MUMPS.default_cntl64[:]; comm=fcomm)
+    du = Vector{Float64}(undef, n)
     # `finally` because the status checks throw: an instance left for the GC is finalized
     # after MPI_Finalize, and MUMPS' destructor then aborts the run. Collective either way.
     try
-        MUMPS.associate_matrix!(m, K)
+        is_root && MUMPS.associate_matrix!(m, K; unsafe=true) # findnz allocates fresh COO arrays without mutating K
         MUMPS.factorize!(m)
         _check_status(m, :factorize, comm)
-        MUMPS.associate_rhs!(m, copy(residual))   # copy: MUMPS overwrites the rhs in place
+        is_root && MUMPS.associate_rhs!(m, collect(Float64, residual); unsafe=true) # single copy: MUMPS overwrites rhs in place
         MUMPS.solve!(m)
         _check_status(m, :solve, comm)
-        MPI.Comm_rank(comm) == 0 && (du .= MUMPS.get_solution(m))
+        is_root && (du .= MUMPS.get_solution(m))
     finally
         finalize(m)
     end
-    MPI.Bcast!(du, 0, comm)
-    verify_rtol > 0 && _check_backward_error(K, du, residual, verify_rtol, comm)
+    MPI.Comm_size(comm) > 1 && MPI.Bcast!(du, 0, comm)
+    verify_rtol > 0 && _check_backward_error(K, du, residual, verify_rtol, comm, is_root)
     return du
 end
 
@@ -72,27 +103,25 @@ function _check_status(m, phase::Symbol, comm)
     return nothing
 end
 
-# A direct solve is backward stable, so `K * du` must reproduce `residual`. One matvec,
-# and the only check that does not depend on MUMPS reporting its own failure.
-# Synchronized across `comm` so borderline residuals near `rtol` cannot diverge across ranks.
-function _check_backward_error(K, du, residual, rtol, comm)
-    scale = norm(residual)
-    rel = if scale == 0
-        0.0
-    else
-        w = similar(du)
-        mul!(w, K, du)
-        w .-= residual
-        norm(w) / scale
+# A direct solve is backward stable, so `K * du` must reproduce `residual`. One matvec on
+# rank 0 of `comm`, and the only check that does not depend on MUMPS reporting its own failure.
+function _check_backward_error(K, du, residual, rtol, comm, is_root::Bool)
+    failed = false
+    rel = 0.0
+    if is_root
+        scale = norm(residual)
+        if scale != 0
+            w = similar(du)
+            mul!(w, K, du)
+            w .-= residual
+            rel = norm(w) / scale
+        end
+        failed = !(isfinite(rel) && rel <= rtol)
     end
-    local_failed = !(isfinite(rel) && rel <= rtol)
-    nranks = MPI.Comm_size(comm)
-    any_failed = nranks > 1 ? MPI.Allreduce(local_failed, |, comm) : local_failed
-    if any_failed
-        worst_input = isfinite(rel) ? rel : Inf
-        reported_rel = nranks > 1 ? MPI.Allreduce(worst_input, MPI.MAX, comm) : rel
-        throw(FerriteSolidMechanics.DistributedSolveError(:verify, 0, isfinite(rel) ? reported_rel : rel))
+    if MPI.Comm_size(comm) > 1
+        failed, rel = MPI.bcast((failed, rel), 0, comm)
     end
+    failed && throw(FerriteSolidMechanics.DistributedSolveError(:verify, 0, rel))
     return nothing
 end
 

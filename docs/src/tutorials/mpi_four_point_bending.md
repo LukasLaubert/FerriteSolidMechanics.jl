@@ -268,12 +268,10 @@ import MUMPS   # loads the FerriteSolidMechanics MUMPS extension; add MUMPS.jl t
 u .-= distributed_solve(K, residual, MPI.COMM_WORLD)
 ```
 
-MUMPS is loaded through a package extension, so nothing is installed unless you `import MUMPS`.
-This is an opt-in path and Unix/cluster-only.
-Every rank calls it with its copy of `K` and `residual`, and all ranks receive the same `du`.
-Only the triangular factors are distributed; `K` itself stays replicated on every rank.
-The factors use far more memory than `K`, so distributing them is what saves memory.
-This, however, does not help once `K` itself exceeds one node's memory.
+MUMPS is an optional, Unix-only package extension, so nothing extra is loaded unless you `import MUMPS`.
+Every rank calls `distributed_solve` collectively and receives the same `du`.
+Only the triangular factors are distributed, while `GenericMaterialAssembler` still replicates `K` on each rank; because the factors are far larger than `K`, this saves memory until `K` itself exceeds one node's RAM.
+See [`distributed_solve`](@ref) for advanced usage such as MPI sub-communicators or providing `K` and `residual` on rank 0 only.
 
 ### When it pays off
 

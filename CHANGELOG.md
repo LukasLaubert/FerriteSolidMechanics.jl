@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-16
+
+### Fixed
+
+- `distributed_solve` now forwards `comm` (via `MPI.API.MPI_Comm_c2f`) to `MUMPS.Mumps` instead of defaulting to `MPI.COMM_WORLD`, fixing a deadlock when solving on a sub-communicator, and rejects `MPI.COMM_NULL` with an `ArgumentError`.
+
+### Changed
+
+- `distributed_solve` now associates `K` and `residual` and evaluates its `verify_rtol` backward-error check on rank 0 of `comm` only (`ICNTL(18) = 0`), broadcasting the verification result across `comm` and avoiding a redundant `deepcopy(K)`. Non-root ranks may pass `nothing` for `K` and/or `residual` while existing replicated callers remain supported. Bumped `[compat]` to `MPI = "0.20.19"` and `MUMPS = "1.4.2"`.
+
 ## [0.2.1] - 2026-12-02
 
 ### Added
@@ -72,7 +82,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `LoadHandler` with the load types `BodyForce`, `Traction`, `Pressure` and `NodalForce`. `external_forces!` assembles the external force vector for a given load factor or time.
 - `FromMaterialModelsBase`, which runs a material written for MaterialModelsBase.jl or MechanicalMaterialModels.jl through the same assembly path as a bundled model. Provided by the MaterialModelsBase package extension.
 
-[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/releases/tag/v0.1.0

@@ -12,13 +12,14 @@ The method comes from a package extension.
 Add MUMPS.jl to the environment and load it with `import MUMPS`, which is what defines the method.
 Calling `distributed_solve` beforehand raises a `MethodError`.
 
-Every rank passes its own copy of the assembled `K` and `residual`.
-MUMPS factorizes across `comm` and broadcasts the solution back, so all ranks return the same `du`.
+`comm` may be `MPI.COMM_WORLD` or any active MPI sub-communicator; every rank in `comm` must call `distributed_solve` collectively, while ranks outside `comm` do not participate.
+MUMPS uses centralized host input (`ICNTL(18) = 0`), so only rank 0 of `comm` needs `K` and `residual` (non-root ranks may pass `nothing` to avoid replicating the matrix across ranks; passing full copies on all ranks remains supported and is ignored on non-root ranks).
+MUMPS factorizes across `comm` and broadcasts the solution back, so all ranks in `comm` return the same `du`.
 `residual` is left unchanged.
 
-Before returning, `distributed_solve` checks `du` against `K * du ≈ residual` to a relative tolerance of `verify_rtol` and throws a [`DistributedSolveError`](@ref) when that check fails.
+Before returning, `distributed_solve` checks `du` against `K * du ≈ residual` on rank 0 of `comm` to a relative tolerance of `verify_rtol`, broadcasts the pass/fail result across `comm`, and throws a [`DistributedSolveError`](@ref) on all ranks in `comm` when that check fails.
 The check exists because MUMPS reported success on a cluster run whose solution was wrong.
-It costs one sparse matrix-vector product per call (one per Newton iteration; each rank checks its own copy and synchronizes the pass/fail result across `comm`), which is negligible next to the factorization.
+It costs one sparse matrix-vector product on rank 0 per call (one per Newton iteration), which is negligible next to the factorization.
 A working solve satisfies it to roughly machine precision.
 Set `verify_rtol=0` to skip it.
 

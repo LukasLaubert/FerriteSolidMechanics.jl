@@ -88,6 +88,67 @@ for _ in 1:3
 end
 norm(distributed_solve(K, r, COMM) - du) == 0.0 || fail("a failed solve disturbed the next one")
 
+# Rank-0-only K and residual (`nothing` on non-root ranks) matches replicated solve.
+K_root = RANK == 0 ? K : nothing
+r_root = RANK == 0 ? r : nothing
+du_root = distributed_solve(K_root, r_root, COMM)
+norm(du_root - du) < 1.0e-12 || fail("rank-0-only K/residual solve differed from replicated solve")
+
+# Singular K on rank 0 with `nothing` on workers throws DistributedSolveError synchronously.
+Ksing_root = RANK == 0 ? Ksing : nothing
+singular_root_threw = try
+    distributed_solve(Ksing_root, r_root, COMM)
+    false
+catch err
+    err isa DistributedSolveError || fail("singular root K threw $(typeof(err)), not DistributedSolveError")
+    true
+end
+singular_root_threw || fail("singular root K returned instead of throwing")
+MPI.Allreduce(singular_root_threw, &, COMM) || fail("ranks disagreed on singular root K failure")
+
+# Invalid root input throws ArgumentError collectively on all ranks without hanging workers.
+bad_root_threw = try
+    distributed_solve(nothing, r_root, COMM)
+    false
+catch err
+    err isa ArgumentError || fail("nothing root K threw $(typeof(err)), not ArgumentError")
+    true
+end
+bad_root_threw || fail("nothing root K returned instead of throwing")
+MPI.Allreduce(bad_root_threw, &, COMM) || fail("ranks disagreed on invalid root K failure")
+
+# MPI.COMM_NULL is rejected explicitly.
+null_comm_threw = try
+    distributed_solve(K, r, MPI.COMM_NULL)
+    false
+catch err
+    err isa ArgumentError || fail("COMM_NULL threw $(typeof(err)), not ArgumentError")
+    true
+end
+null_comm_threw || fail("COMM_NULL returned instead of throwing")
+
+# Active sub-communicators work cleanly while excluded ranks do not participate (including when
+# sub-comm rank 0 is not COMM_WORLD rank 0).
+if NRANKS >= 2
+    color = RANK < (NRANKS ÷ 2) ? 0 : 1
+    subcomm = MPI.Comm_split(COMM, color, RANK)
+    try
+        sub_rank = MPI.Comm_rank(subcomm)
+        if color == 0
+            du_sub0 = distributed_solve(sub_rank == 0 ? K : nothing, sub_rank == 0 ? r : nothing, subcomm)
+            norm(du_sub0 - du) / norm(du) < 1.0e-8 || fail("subcomm color 0 disagreed with world solve")
+        end
+        MPI.Barrier(COMM)
+        if color == 1
+            du_sub1 = distributed_solve(sub_rank == 0 ? K : nothing, sub_rank == 0 ? r : nothing, subcomm)
+            norm(du_sub1 - du) / norm(du) < 1.0e-8 || fail("subcomm color 1 disagreed with world solve")
+        end
+        MPI.Barrier(COMM)
+    finally
+        MPI.free(subcomm)
+    end
+end
+
 if RANK == 0
     serialize(OUTFILE, Dict("nranks" => NRANKS, "du" => du, "maxresid" => maxresid))
 end
