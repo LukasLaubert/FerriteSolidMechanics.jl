@@ -1,7 +1,10 @@
 # FerriteSolidMechanics.jl
 
+[![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.21856244-blue.svg)](https://doi.org/10.5281/zenodo.21856244)
 [![CI](https://github.com/LukasLaubert/FerriteSolidMechanics.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/LukasLaubert/FerriteSolidMechanics.jl/actions/workflows/ci.yml)
-[![Documentation](https://github.com/LukasLaubert/FerriteSolidMechanics.jl/actions/workflows/docs.yml/badge.svg)](https://github.com/LukasLaubert/FerriteSolidMechanics.jl/actions/workflows/docs.yml)
+[![Documentation](https://img.shields.io/badge/Documentation-stable-blue.svg)](https://lukaslaubert.github.io/FerriteSolidMechanics.jl/stable/)
+[![Julia](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)](https://julialang.org/)
+[![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 A solid mechanics assembly framework and material model library for [Ferrite.jl](https://github.com/Ferrite-FEM/Ferrite.jl).
 
@@ -91,6 +94,8 @@ See [`examples/plate_with_hole_planestress.jl`](https://lukaslaubert.github.io/F
 </details>
 
 ## Related packages and acknowledgements
+
+For calibrating material model parameters against reference data, see [FerriteMaterialFitter.jl](https://github.com/LukasLaubert/FerriteMaterialFitter.jl).
 
 FerriteSolidMechanics.jl follows conventions established by earlier Julia packages.
 The `material_response` interface, the `AbstractMaterial` / `AbstractMaterialState` pair, and the `PlaneStrain` / `PlaneStress` wrapper names originate from [MaterialModels.jl](https://github.com/kimauth/MaterialModels.jl) (K. Auth and contributors), from which [MaterialModelsBase.jl](https://github.com/KnutAM/MaterialModelsBase.jl) (K. A. Meyer) was developed as an implementation-independent interface package; materials written for MaterialModelsBase can be used here through the `FromMaterialModelsBase` wrapper.
