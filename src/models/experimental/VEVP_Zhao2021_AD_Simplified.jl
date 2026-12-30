@@ -176,9 +176,9 @@ function _assemble_element!(ke, re, states::Vector{<:AbstractMaterialState}, mp:
     end
 end
 
-function _compute_stress_qp(mp::VEVP_Zhao2021_AD_Simplified, cellvalues, alphavalues, qp, u_local, state::VEVP_Zhao2021_AD_SimplifiedState, dt=0.0)
-    F = deformation_gradient(cellvalues, qp, u_local)
-    sigma, _, _, _ = solve_local_vevp_zhao(F, dt, mp, state)
+function material_stress(mp::VEVP_Zhao2021_AD_Simplified, F::Tensor{2,3}, state::VEVP_Zhao2021_AD_SimplifiedState, dt, cache=nothing)
+    current = VEVP_Zhao2021_AD_SimplifiedState(state.current, state.current)
+    sigma, _, _, _ = solve_local_vevp_zhao(F, 0.0, mp, current)
     return sigma
 end
 

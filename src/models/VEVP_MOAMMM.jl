@@ -243,6 +243,151 @@ function _DPcoeff_umat(alpha::Float64, sc::T, st::T) where T
     return m, a0, a1, a2
 end
 
+function _solve_moammm_plastic_multiplier(prm, PhiEq_tr::T, pt_tr::T, GGe::T, KKe::T, gn::T, gma_0::T, ft::T, dt::Float64, hardn_fn::F1, dpcoeff_fn::F2, err_ctor::F3) where {T,F1,F2,F3}
+    beta = 4.5 * (1.0 - 2.0 * prm.nu_p) / (prm.nu_p + 1.0)
+    kp = 1.0 / sqrt(1.0 + 2.0 * prm.nu_p^2)
+    eta_over_dt = prm.eta / dt
+    _, _, _, _, hhbi = hardn_fn(prm, gma_0, gn)
+    GGti = GGe + (kp / 2.0) * hhbi
+    KKti = KKe + (kp / 3.0) * hhbi
+
+    function _moammm_state(Gs, _PhiEq_tr, _pt_tr, _GGti, _KKti, _gn)
+        u_s = 1.0 + 6.0 * _GGti * Gs
+        v_s = 1.0 + 2.0 * beta * _KKti * Gs
+        PhiEq_s = _PhiEq_tr / u_s
+        pt_s = _pt_tr / v_s
+        A_s = sqrt(6.0 * PhiEq_s^2 + (4.0 / 3.0) * beta^2 * pt_s^2)
+        gi_s = _gn + kp * Gs * A_s
+        return u_s, v_s, PhiEq_s, pt_s, A_s, gi_s
+    end
+
+    function _moammm_f(Gs, _PhiEq_tr, _pt_tr, _GGti, _KKti, _gn, _gma_0)
+        _, _, PhiEq_s, pt_s, _, gi_s = _moammm_state(Gs, _PhiEq_tr, _pt_tr, _GGti, _KKti, _gn)
+        sci, sti, _, _, _ = hardn_fn(prm, _gma_0, gi_s)
+        _, a0i, a1i, a2i = dpcoeff_fn(prm.alpha, sci, sti)
+        return a2i * max(eps(), PhiEq_s)^prm.alpha - a1i * pt_s - a0i - (eta_over_dt * Gs)^prm.p_exp
+    end
+
+    function _moammm_f_df(Gs, _PhiEq_tr, _pt_tr, _GGti, _KKti, _gn, _gma_0)
+        u_s, v_s, PhiEq_s, pt_s, A_s, gi_s = _moammm_state(Gs, _PhiEq_tr, _pt_tr, _GGti, _KKti, _gn)
+        sci, sti, hhci, hhti, _ = hardn_fn(prm, _gma_0, gi_s)
+        mi, a0i, a1i, a2i = dpcoeff_fn(prm.alpha, sci, sti)
+        phi_eff = max(eps(), PhiEq_s)
+        phi_pow = phi_eff^prm.alpha
+        visc = (eta_over_dt * Gs)^prm.p_exp
+        f_s = a2i * phi_pow - a1i * pt_s - a0i - visc
+        dPhiEq = -6.0 * _GGti * PhiEq_s / u_s
+        dpt = -2.0 * beta * _KKti * pt_s / v_s
+        dA = A_s > 0.0 ? (6.0 * PhiEq_s * dPhiEq + (4.0 / 3.0) * beta^2 * pt_s * dpt) / A_s : zero(A_s)
+        dgi = kp * (A_s + Gs * dA)
+        sc_safe = max(eps(), sci)
+        Dm = (hhti * sci - hhci * sti) / (sc_safe^2)
+        m_pow = mi^(prm.alpha - 1.0)
+        m_alpha = mi^prm.alpha
+        Da2 = -prm.alpha * a2i / sc_safe * hhci
+        Da1 = (3.0 / sc_safe) * (((prm.alpha * m_pow * (mi + 1.0) - (m_alpha - 1.0)) / (mi + 1.0)^2) * Dm - ((m_alpha - 1.0) / (mi + 1.0)) / sc_safe * hhci)
+        Da0 = ((prm.alpha * m_pow + 1.0) * (mi + 1.0) - (m_alpha + mi)) / (mi + 1.0)^2 * Dm
+        dphi_term = PhiEq_s > eps() ? (prm.alpha * a2i * (phi_eff^(prm.alpha - 1.0)) * dPhiEq) : zero(phi_pow)
+        Df_s = (Da2 * phi_pow - Da1 * pt_s - Da0) * dgi + dphi_term - a1i * dpt - prm.p_exp * visc / Gs
+        return f_s, Df_s
+    end
+
+    PhiEq_tr_v = Float64(Tensors.value(PhiEq_tr))
+    pt_tr_v = Float64(Tensors.value(pt_tr))
+    GGti_v = Float64(Tensors.value(GGti))
+    KKti_v = Float64(Tensors.value(KKti))
+    gn_v = Float64(Tensors.value(gn))
+    gma_0_v = Float64(Tensors.value(gma_0))
+    ft_v = Float64(Tensors.value(ft))
+
+    G_lo = 0.0
+    G_visc = ft_v^(1.0 / prm.p_exp) / eta_over_dt
+    G_el = GGti_v > 0.0 ? 1.0 / (6.0 * GGti_v) : G_visc
+    G_hi = min(G_visc, G_el)
+    if !(isfinite(G_hi) && G_hi > 0.0)
+        G_hi = (isfinite(G_el) && G_el > 0.0) ? G_el : 1.0
+    end
+    f_hi = _moammm_f(G_hi, PhiEq_tr_v, pt_tr_v, GGti_v, KKti_v, gn_v, gma_0_v)
+    maxiter = 500
+    bracketed = isfinite(f_hi) && f_hi <= 0.0
+    if !bracketed
+        for _ in 1:maxiter
+            if !isfinite(f_hi) || !isfinite(G_hi)
+                break
+            end
+            G_lo = G_hi
+            G_hi *= 2.0
+            f_hi = _moammm_f(G_hi, PhiEq_tr_v, pt_tr_v, GGti_v, KKti_v, gn_v, gma_0_v)
+            if isfinite(f_hi) && f_hi <= 0.0
+                bracketed = true
+                break
+            end
+        end
+    end
+
+    G_v = G_hi
+    last_f = ft_v
+    converged = false
+    if bracketed
+        if f_hi == 0.0
+            G_v = G_hi
+            last_f = 0.0
+            converged = true
+        else
+            G_v = 0.5 * (G_lo + G_hi)
+            dx_old = G_hi - G_lo
+            dx = dx_old
+            for _ in 1:maxiter
+                f_v, Df_v = _moammm_f_df(G_v, PhiEq_tr_v, pt_tr_v, GGti_v, KKti_v, gn_v, gma_0_v)
+                last_f = f_v
+                if !isfinite(f_v)
+                    break
+                end
+                if abs(f_v) < 1e-12
+                    converged = true
+                    break
+                end
+                if f_v > 0.0
+                    G_lo = G_v
+                else
+                    G_hi = G_v
+                end
+                if (G_hi - G_lo) <= 4.0 * eps(G_hi)
+                    converged = abs(f_v) < 1e-11
+                    break
+                end
+                use_bisect = !isfinite(Df_v) || Df_v == 0.0 ||
+                    ((G_v - G_hi) * Df_v - f_v) * ((G_v - G_lo) * Df_v - f_v) > 0.0 ||
+                    abs(2.0 * f_v) > abs(dx_old * Df_v)
+                if use_bisect
+                    dx_old = dx
+                    dx = 0.5 * (G_hi - G_lo)
+                    G_v = G_lo + dx
+                else
+                    dx_old = dx
+                    dx = f_v / Df_v
+                    G_v -= dx
+                end
+                if !(G_lo < G_v < G_hi)
+                    dx = 0.5 * (G_hi - G_lo)
+                    G_v = G_lo + dx
+                end
+            end
+        end
+    end
+    converged || throw(err_ctor(G_v, last_f, maxiter))
+
+    # Preserve exact AD tangent via implicit differentiation: one Newton step in T
+    G = if T === Float64
+        G_v
+    else
+        f_T, Df_T = _moammm_f_df(T(G_v), PhiEq_tr, pt_tr, GGti, KKti, gn, gma_0)
+        T(G_v) - f_T / Df_T
+    end
+    u, _, _, pt_i, _, gi = _moammm_state(G, PhiEq_tr, pt_tr, GGti, KKti, gn)
+    return G, beta, kp, u, pt_i, gi
+end
+
 # --- 5. Main driver ---
 
 """
@@ -290,7 +435,11 @@ function solve_local_vevp_moammm(F::Tensor{2,3,T}, dt::Float64, mat::VEVP_MOAMMM
 
     bn = prev.previous_b
     phi_tr = kappa_tr - bn
-    pt_tr, PhiEq_tr = tr(phi_tr) / 3.0, sqrt(1.5 * (dev(phi_tr) ⊡ dev(phi_tr)))
+    phi_dev = dev(phi_tr)
+    phi_eq2 = 1.5 * (phi_dev ⊡ phi_dev)
+    # value-branched sqrt: plain sqrt() NaNs the AD tangent at zero deviator (F ∝ I)
+    PhiEq_tr = Tensors.value(phi_eq2) > 1e-28 ? sqrt(phi_eq2) : zero(phi_eq2)
+    pt_tr = tr(phi_tr) / 3.0
     gn = T(prev.previous_gma)
     gma_0 = gn
     sc, st, _, _, _ = _hardn_umat(prm, gma_0, gn)
@@ -305,48 +454,13 @@ function solve_local_vevp_moammm(F::Tensor{2,3,T}, dt::Float64, mat::VEVP_MOAMMM
         return (Fe ⋅ (2.0 * (kappa ⊡ dEdC)) ⋅ Fe') / J
     end
 
-    if ft <= 1e-11
+    if ft <= 1e-11 || dt <= 0.0
         σ_f = compute_cauchy(Fe_tr, Ce_tr, kappa_tr, det(F))
     else
-        # Plastic corrector
-        G, beta, kp = zero(T), 4.5 * (1.0 - 2.0 * prm.nu_p) / (prm.nu_p + 1.0), 1.0 / sqrt(1.0 + 2.0 * prm.nu_p^2)
-        u, v, gi, pt_i, PhiEq_i = 1.0, 1.0, gn, pt_tr, PhiEq_tr
-        maxiter = 500
-        converged = false
-        last_f = ft
-        for _ in 1:maxiter
-            sci, sti, hhci, hhti, hhbi = _hardn_umat(prm, gma_0, gi)
-            mi, a0i, a1i, a2i = _DPcoeff_umat(prm.alpha, sci, sti)
-            GGti, KKti = GGe + (kp / 2.0) * hhbi, KKe + (kp / 3.0) * hhbi
-            # Guard dt=0 so stress output does not introduce viscous flow
-            eta_over_dt = dt > 0.0 ? prm.eta / dt : 0.0
-            f = a2i * max(eps(), PhiEq_i)^prm.alpha - a1i * pt_i - a0i
-            G > 0 && (f -= (eta_over_dt * (G + 1e-20))^prm.p_exp)
-            last_f = f
-            if abs(f) < 1e-11
-                converged = true
-                break
-            end
-            A = sqrt(6 * PhiEq_i^2 + (4 / 3) * beta^2 * pt_i^2)
-            dAdG = -(72 * GGti * PhiEq_i^2 / u + 16 * KKti * beta^3 * pt_i^2 / (3 * v)) / (2 * A)
-            dDgG = kp * (A + G * dAdG)
-            Dm = (hhti * sci - hhci * sti) / max(eps(), sci^2)
-            Da1 = (3 / max(eps(), sci)) * (prm.alpha * mi^(prm.alpha - 1) / (mi + 1) - ((mi^prm.alpha - 1) / (mi + 1)) / (mi + 1))
-            H2, H1 = -prm.alpha * (max(eps(), sci)^(-prm.alpha - 1)) * hhci, Da1 * Dm - 3 * ((mi^prm.alpha - 1) / (mi + 1) / max(eps(), sci^2)) * hhci
-            H0 = ((prm.alpha * mi^(prm.alpha - 1) + 1.0) / (mi + 1) - ((prm.alpha * mi^(prm.alpha - 1) + mi) / (mi + 1)) / (mi + 1)) * Dm
-            Df = (H2 * max(eps(), PhiEq_i)^prm.alpha - H1 * pt_i - H0) * dDgG - (prm.alpha * a2i * 6.0 * GGti * max(eps(), PhiEq_i)^prm.alpha) / u + a1i * pt_i * 2.0 * beta * KKti / v
-            G > 0 && (Df -= prm.p_exp * eta_over_dt^prm.p_exp * (G + 1e-20)^(prm.p_exp - 1.0))
-            dG = -f / Df
-            if (G + dG) <= 0
-                G /= 2.0
-            else
-                G += dG
-            end
-            u, v = 1 + 6 * GGti * G, 1 + 2 * beta * KKti * G
-            PhiEq_i, pt_i = PhiEq_tr / u, pt_tr / v
-            gi = gn + kp * G * sqrt(6.0 * PhiEq_i^2 + (4.0 / 3.0) * beta^2 * pt_i^2)
-        end
-        converged || throw(VEVP_MOAMMMConvergenceError(Tensors.value(G), Tensors.value(last_f), maxiter))
+        G, beta, kp, u, pt_i, gi = _solve_moammm_plastic_multiplier(
+            prm, PhiEq_tr, pt_tr, GGe, KKe, gn, gma_0, ft, dt,
+            _hardn_umat, _DPcoeff_umat, VEVP_MOAMMMConvergenceError,
+        )
         # Corrected state
         Q = 3 * (dev(phi_tr) / u) + (2.0 * beta * pt_i / 3) * I_mat
         Fvp_f = _approx_exp_umat(G * Q, prm.order) ⋅ Fvp_n
@@ -392,30 +506,25 @@ function set_trial!(state::VEVP_MOAMMMState, new::NamedTuple)
     return nothing
 end
 
-function material_stress(mp::VEVP_MOAMMM, F::Tensor{2,3}, state::VEVP_MOAMMMState, dt, cache=nothing)
-    old_Fvp = state.previous_Fvp
-    old_Eve = state.previous_Eve
-    old_gma = state.previous_gma
-    old_b = state.previous_b
-    old_AA = state.previous_AA
-    old_BB = state.previous_BB
-
-    state.previous_Fvp = state.current_Fvp
-    state.previous_Eve = state.current_Eve
-    state.previous_gma = state.current_gma
-    state.previous_b = state.current_b
-    state.previous_AA = state.current_AA
-    state.previous_BB = state.current_BB
-    return try
-        solve_local_vevp_moammm(F, 0.0, mp, state)[1]  # pass dt=0.0 to not advance history in postprocessing (!)
-    finally
-        state.previous_Fvp = old_Fvp
-        state.previous_Eve = old_Eve
-        state.previous_gma = old_gma
-        state.previous_b = old_b
-        state.previous_AA = old_AA
-        state.previous_BB = old_BB
+function _vevp_moammm_stress(F::Tensor{2,3,T}, mp::VEVP_MOAMMM, Fvp_n, Eve_n, AA_n, BB_n) where T
+    I_mat = one(Tensor{2,3,T})
+    Fe = F ⋅ inv(Fvp_n)
+    Ce = symmetric(Fe' ⋅ Fe)
+    Eve = 0.5 * _approx_log_umat(Ce - I_mat, mp.order)
+    dE = Eve - Eve_n
+    dev_dE, tr_dE = dev(dE), tr(dE)
+    dk = dev(Eve) * (2 * mp.GG_inf)
+    pv = tr(Eve) * mp.KK_inf
+    for i in 1:mp.nbr
+        dk += 2 * mp.GG[i] * (AA_n[i] + dev_dE)
+        pv += (T(BB_n[i]) + tr_dE) * mp.KK[i]
     end
+    dEdC = 0.5 * _d_approx_log_umat(Ce - I_mat, mp.order)
+    return (Fe ⋅ (2.0 * ((dk + pv * I_mat) ⊡ dEdC)) ⋅ Fe') / det(F)
+end
+
+function material_stress(mp::VEVP_MOAMMM, F::Tensor{2,3}, state::VEVP_MOAMMMState, dt, cache=nothing)
+    return _vevp_moammm_stress(F, mp, state.current_Fvp, state.current_Eve, state.current_AA, state.current_BB)
 end
 
 # 2D wrapper interface for VEVP_MOAMMM

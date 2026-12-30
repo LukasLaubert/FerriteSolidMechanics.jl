@@ -14,6 +14,7 @@ using Test
     include("test_vepd_detrez2010_histories.jl")
     include("test_vevp_zhao2021_tangent.jl")
     include("test_vevp_zhao2021_histories.jl")
+    include("test_vevp_moammm.jl")
     include("test_stress_extraction.jl")
     include("test_state_management.jl")
     include("test_loads.jl")

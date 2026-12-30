@@ -277,7 +277,11 @@ function solve_local_vevp_moammm(F::Tensor{2,3,T}, dt::Float64, mat::VEVP_MOAMMM
 
     bn = _get_umat_tensor(vars_n, 20, T)
     phi_tr = kappa_tr - bn
-    pt_tr, PhiEq_tr = tr(phi_tr) / 3.0, sqrt(1.5 * (dev(phi_tr) ⊡ dev(phi_tr)))
+    phi_dev = dev(phi_tr)
+    phi_eq2 = 1.5 * (phi_dev ⊡ phi_dev)
+    # value-branched sqrt: plain sqrt() NaNs the AD tangent at zero deviator (F ∝ I)
+    PhiEq_tr = Tensors.value(phi_eq2) > 1e-28 ? sqrt(phi_eq2) : zero(phi_eq2)
+    pt_tr = tr(phi_tr) / 3.0
     gn = T(vars_n[19])
     gma_0 = gn
     sc, st, _, _, _ = _hardn_umat(prm, gma_0, gn)
@@ -292,49 +296,13 @@ function solve_local_vevp_moammm(F::Tensor{2,3,T}, dt::Float64, mat::VEVP_MOAMMM
         return (Fe ⋅ (2.0 * (kappa ⊡ dEdC)) ⋅ Fe') / J
     end
 
-    if ft <= 1e-11
+    if ft <= 1e-11 || dt <= 0.0
         σ_f = compute_cauchy(Fe_tr, Ce_tr, kappa_tr, det(F))
     else
-        # PLASTIC (nlinSolver)
-        G, beta, kp = zero(T), 4.5 * (1.0 - 2.0 * prm.nu_p) / (prm.nu_p + 1.0), 1.0 / sqrt(1.0 + 2.0 * prm.nu_p^2)
-        u, v, gi, pt_i, PhiEq_i = 1.0, 1.0, gn, pt_tr, PhiEq_tr
-        maxiter = 500
-        converged = false
-        last_f = ft
-        for _ in 1:maxiter
-            sci, sti, hhci, hhti, hhbi = _hardn_umat(prm, gma_0, gi)
-            mi, a0i, a1i, a2i = _DPcoeff_umat(prm.alpha, sci, sti)
-            GGti, KKti = GGe + (kp / 2.0) * hhbi, KKe + (kp / 3.0) * hhbi
-            # Viscoplastic flow rate: eta/dt for dt>0, 0 for dt=0 (rate-independent limit)
-            # For dt=0, (eta_over_dt * (G + 1e-20))^p_exp = 0 (since p_exp > 0 by construction), so the rate-independent return mapping is recovered automatically
-            eta_over_dt = dt > 0.0 ? prm.eta / dt : 0.0
-            f = a2i * max(eps(), PhiEq_i)^prm.alpha - a1i * pt_i - a0i
-            G > 0 && (f -= (eta_over_dt * (G + 1e-20))^prm.p_exp)
-            last_f = f
-            if abs(f) < 1e-11
-                converged = true
-                break
-            end
-            A = sqrt(6 * PhiEq_i^2 + (4 / 3) * beta^2 * pt_i^2)
-            dAdG = -(72 * GGti * PhiEq_i^2 / u + 16 * KKti * beta^3 * pt_i^2 / (3 * v)) / (2 * A)
-            dDgG = kp * (A + G * dAdG)
-            Dm = (hhti * sci - hhci * sti) / max(eps(), sci^2)
-            Da1 = (3 / max(eps(), sci)) * (prm.alpha * mi^(prm.alpha - 1) / (mi + 1) - ((mi^prm.alpha - 1) / (mi + 1)) / (mi + 1))
-            H2, H1 = -prm.alpha * (max(eps(), sci)^(-prm.alpha - 1)) * hhci, Da1 * Dm - 3 * ((mi^prm.alpha - 1) / (mi + 1) / max(eps(), sci^2)) * hhci
-            H0 = ((prm.alpha * mi^(prm.alpha - 1) + 1.0) / (mi + 1) - ((prm.alpha * mi^(prm.alpha - 1) + mi) / (mi + 1)) / (mi + 1)) * Dm
-            Df = (H2 * max(eps(), PhiEq_i)^prm.alpha - H1 * pt_i - H0) * dDgG - (prm.alpha * a2i * 6.0 * GGti * max(eps(), PhiEq_i)^prm.alpha) / u + a1i * pt_i * 2.0 * beta * KKti / v
-            G > 0 && (Df -= prm.p_exp * eta_over_dt^prm.p_exp * (G + 1e-20)^(prm.p_exp - 1.0))
-            dG = -f / Df
-            if (G + dG) <= 0
-                G /= 2.0
-            else
-                G += dG
-            end
-            u, v = 1 + 6 * GGti * G, 1 + 2 * beta * KKti * G
-            PhiEq_i, pt_i = PhiEq_tr / u, pt_tr / v
-            gi = gn + kp * G * sqrt(6.0 * PhiEq_i^2 + (4.0 / 3.0) * beta^2 * pt_i^2)
-        end
-        converged || throw(VEVP_MOAMMM_VarsNConvergenceError(Tensors.value(G), Tensors.value(last_f), maxiter))
+        G, beta, kp, u, pt_i, gi = _solve_moammm_plastic_multiplier(
+            prm, PhiEq_tr, pt_tr, GGe, KKe, gn, gma_0, ft, dt,
+            _hardn_umat, _DPcoeff_umat, VEVP_MOAMMM_VarsNConvergenceError,
+        )
         # Correctors
         Q = 3 * (dev(phi_tr) / u) + (2.0 * beta * pt_i / 3) * I_mat
         Fvp_f = _approx_exp_umat(G * Q, prm.order) ⋅ Fvp_n
@@ -388,9 +356,27 @@ function _assemble_element!(ke, re, states::Vector{<:AbstractMaterialState}, mp:
     end
 end
 
-function _compute_stress_qp(mp::VEVP_MOAMMM_VarsN, cv, av, qp, ul, state::VEVP_MOAMMM_VarsNState, dt=0.0)
-    F = deformation_gradient(cv, qp, ul)
-    return solve_local_vevp_moammm(F, 0.0, mp, state.vars)[1]
+function _vevp_moammm_varsn_stress(F::Tensor{2,3,T}, mp::VEVP_MOAMMM_VarsN, vars::Vector{Float64}) where T
+    I_mat = one(Tensor{2,3,T})
+    Fvp_n = _get_umat_tensor(vars, 1, T)
+    Fe = F ⋅ inv(Fvp_n)
+    Ce = symmetric(Fe' ⋅ Fe)
+    Eve = 0.5 * _approx_log_umat(Ce - I_mat, mp.order)
+    Eve_n = _get_umat_tensor(vars, 10, T)
+    dE = Eve - Eve_n
+    dev_dE, tr_dE = dev(dE), tr(dE)
+    dk = dev(Eve) * (2 * mp.GG_inf)
+    pv = tr(Eve) * mp.KK_inf
+    for i in 1:mp.nbr
+        dk += 2 * mp.GG[i] * (_get_umat_tensor(vars, _mustafa_aa_idx(i), T) + dev_dE)
+        pv += (T(vars[_mustafa_bb_idx(i, mp.nbr)]) + tr_dE) * mp.KK[i]
+    end
+    dEdC = 0.5 * _d_approx_log_umat(Ce - I_mat, mp.order)
+    return (Fe ⋅ (2.0 * ((dk + pv * I_mat) ⊡ dEdC)) ⋅ Fe') / det(F)
+end
+
+function material_stress(mp::VEVP_MOAMMM_VarsN, F::Tensor{2,3}, state::VEVP_MOAMMM_VarsNState, dt, cache=nothing)
+    return _vevp_moammm_varsn_stress(F, mp, state.vars)
 end
 
 # 2D wrapper interface for VEVP_MOAMMM_VarsN

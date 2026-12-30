@@ -28,7 +28,7 @@ kinematics(::VEPD_Detrez2010_Optimized) = FiniteStrain()
 function create_state(mat::VEPD_Detrez2010_Optimized)
     Fp = one(Tensor{2,3}); p = 0.0
     Cv = [one(SymmetricTensor{2,3}) for _ in 1:length(mat.G)]
-    return VEPD_Detrez2010_OptimizedState(Fp, p, Cv, Fp, p, Cv)
+    return VEPD_Detrez2010_OptimizedState(Fp, p, copy(Cv), Fp, p, copy(Cv))
 end
 
 function update_state!(state::VEPD_Detrez2010_OptimizedState)
@@ -115,9 +115,9 @@ function _assemble_element!(ke, re, states::Vector{<:AbstractMaterialState}, mp:
     end
 end
 
-function _compute_stress_qp(mp::VEPD_Detrez2010_Optimized, cellvalues, alphavalues, qp, u_local, state::VEPD_Detrez2010_OptimizedState, dt=0.0)
-    F = deformation_gradient(cellvalues, qp, u_local)
-    sigma, _, _, _ = solve_local_vepd_opt(F, dt, mp, state)
+function material_stress(mp::VEPD_Detrez2010_Optimized, F::Tensor{2,3}, state::VEPD_Detrez2010_OptimizedState, dt, cache=nothing)
+    current = VEPD_Detrez2010_OptimizedState(state.current_Fp, state.current_p, state.current_Cv, state.current_Fp, state.current_p, state.current_Cv)
+    sigma, _, _, _ = solve_local_vepd_opt(F, 0.0, mp, current)
     return sigma
 end
 

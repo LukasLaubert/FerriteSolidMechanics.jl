@@ -216,8 +216,7 @@ function _assemble_element!(ke, re, states::Vector{<:AbstractMaterialState}, mp:
     end
 end
 
-function _compute_stress_qp(mp::VEPD_Detrez2010_ClosedCVEndStep, cellvalues, alphavalues, qp, u_local, state::VEPD_Detrez2010_ClosedCVEndStepState, dt=0.0)
-    F = deformation_gradient(cellvalues, qp, u_local)
+function material_stress(mp::VEPD_Detrez2010_ClosedCVEndStep, F::Tensor{2,3}, state::VEPD_Detrez2010_ClosedCVEndStepState, dt, cache=nothing)
     current = VEPD_Detrez2010_ClosedCVEndStepState(state.current_Fp, state.current_p, state.current_Cv, state.current_Fp, state.current_p, state.current_Cv)
     sigma, _, _, _ = solve_local_vepd(F, 0.0, mp, current)
     return sigma

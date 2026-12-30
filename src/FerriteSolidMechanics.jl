@@ -58,7 +58,7 @@ module Experimental
     using LinearAlgebra
     # `using` for names a model calls; `import` for hooks it extends:
     # without `import`, `function material_response(…)` silently creates a local function instead of extending the parent's
-    using ..FerriteSolidMechanics: AbstractMaterial, AbstractMaterialState, NoState, LocalAssemblyFailure, alpha_value, lame_parameters, _vepd_crystalline_stress, _vepd_network_stress, assemble_pk1_tangent!,
+    using ..FerriteSolidMechanics: AbstractMaterial, AbstractMaterialState, NoState, LocalAssemblyFailure, alpha_value, lame_parameters, _vepd_crystalline_stress, _vepd_network_stress, assemble_pk1_tangent!, _solve_moammm_plastic_multiplier,
                               AbstractHyperelastic, SmallStrain, FiniteStrain, MajorSymmetric, Unsymmetric, set_trial!
     import ..FerriteSolidMechanics: is_linear, create_state, update_state!, revert_state!, copy_state!, _assemble_element!, _compute_stress_qp, compute_PK1_3D, update_state_from_3D!, deformation_gradient,
                                material_response, kinematics, material_stress, allocate_material_cache, tangent_symmetry, Ψ, tangent_source

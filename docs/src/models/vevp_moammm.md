@@ -123,7 +123,7 @@ The stored variables follow the original Fortran UMAT state-variable set [2] but
 
 ### Tangent and local integration
 The quadrature point constitutive update performs a Newton–Raphson solve along the Perzyna flow law:
-It solves the overstress consistency equation for the viscoplastic multiplier, unless the trial state already satisfies Perzyna consistency `ft ≤ 1e-11`, in which case the predictor is accepted directly without entering the loop.
+It solves the overstress consistency equation for the viscoplastic multiplier, unless the trial state already satisfies Perzyna consistency `ft ≤ 1e-11` or `dt ≤ 0`, in which case viscoplastic flow is frozen and the predictor is accepted directly without entering the loop.
 The Newton loop has a fixed budget of `maxiter = 500` iterations with a tolerance of `1e-11` on the residual `f`.
 If this budget is exhausted, [`VEVP_MOAMMMConvergenceError`](@ref) is thrown, and adaptive outer solvers can catch it via [`try_stiffness_matrix`](@ref) to reduce the time step with [`TimeStepController`](@ref) or an equivalent policy.
 

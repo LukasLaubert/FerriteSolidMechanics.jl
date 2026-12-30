@@ -38,7 +38,7 @@ function create_state(mat::VEPD_Detrez2010_Implicit)
     Fp = one(Tensor{2,3})
     p = 0.0
     Cv = [one(SymmetricTensor{2,3}) for _ in 1:length(mat.G)]
-    return VEPD_Detrez2010_ImplicitState(Fp, p, Cv, Fp, p, Cv)
+    return VEPD_Detrez2010_ImplicitState(Fp, p, copy(Cv), Fp, p, copy(Cv))
 end
 
 function update_state!(state::VEPD_Detrez2010_ImplicitState)
@@ -146,9 +146,9 @@ function _assemble_element!(ke, re, states::Vector{<:AbstractMaterialState}, mp:
     end
 end
 
-function _compute_stress_qp(mp::VEPD_Detrez2010_Implicit, cellvalues, alphavalues, qp, u_local, state::VEPD_Detrez2010_ImplicitState, dt=0.0)
-    F = deformation_gradient(cellvalues, qp, u_local)
-    sigma, _, _, _ = solve_local_vepd_implicit(F, dt, mp, state)
+function material_stress(mp::VEPD_Detrez2010_Implicit, F::Tensor{2,3}, state::VEPD_Detrez2010_ImplicitState, dt, cache=nothing)
+    current = VEPD_Detrez2010_ImplicitState(state.current_Fp, state.current_p, state.current_Cv, state.current_Fp, state.current_p, state.current_Cv)
+    sigma, _, _, _ = solve_local_vepd_implicit(F, 0.0, mp, current)
     return sigma
 end
 

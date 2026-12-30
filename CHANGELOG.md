@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-30
+
+### Fixed
+
+- `VEVP_MOAMMM` and `Experimental.VEVP_MOAMMM_VarsN` now freeze Perzyna viscoplastic flow when `dt <= 0` instead of collapsing onto the rate-independent yield surface, and evaluate `material_stress` directly from the current state without mutating history or dropping viscous overstress in 3D, `PlaneStrain`, and `PlaneStress`.
+- `VEVP_MOAMMM` and `Experimental.VEVP_MOAMMM_VarsN` now solve the local plastic multiplier with a bracketed Newton and bisection solver using implicit differentiation for AD tangents, fixing convergence failures under combined compression and shear, and guard `sqrt(0)` in the trial deviatoric norm so purely isotropic states return finite tangents.
+- Experimental `VEPD_Detrez2010` variants and `VEVP_Zhao2021_AD_Simplified` now evaluate `material_stress` from the current state without evolving history, and `create_state` no longer aliases `current_Cv` and `previous_Cv`.
+
 ## [0.2.2] - 2026-12-16
 
 ### Fixed
@@ -82,7 +90,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - `LoadHandler` with the load types `BodyForce`, `Traction`, `Pressure` and `NodalForce`. `external_forces!` assembles the external force vector for a given load factor or time.
 - `FromMaterialModelsBase`, which runs a material written for MaterialModelsBase.jl or MechanicalMaterialModels.jl through the same assembly path as a bundled model. Provided by the MaterialModelsBase package extension.
 
-[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.3...HEAD
+[0.2.3]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/LukasLaubert/FerriteSolidMechanics.jl/compare/v0.1.0...v0.2.0
